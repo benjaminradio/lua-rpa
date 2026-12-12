@@ -86,10 +86,27 @@ fn by_label(text: &str, o: &Option<Table>) -> Result<String> {
 }
 fn by_role(role: &str, o: &Option<Table>) -> Result<String> {
     let exact = opt_bool(o, "exact")?.unwrap_or(false);
-    Ok(match opt_str(o, "name")? {
-        Some(n) => format!("internal:role={role}[name={}]", attr_quoted(&n, exact)),
-        None => format!("internal:role={role}"),
-    })
+    let mut sel = format!("internal:role={role}");
+    // Playwright's get_by_role options, in the order its selector generator emits them.
+    for key in [
+        "checked",
+        "disabled",
+        "expanded",
+        "include_hidden",
+        "pressed",
+        "selected",
+    ] {
+        if let Some(v) = opt_bool(o, key)? {
+            sel.push_str(&format!("[{}={v}]", key.replace('_', "-")));
+        }
+    }
+    if let Some(level) = opt_f64(o, "level")? {
+        sel.push_str(&format!("[level={}]", level as i64));
+    }
+    if let Some(n) = opt_str(o, "name")? {
+        sel.push_str(&format!("[name={}]", attr_quoted(&n, exact)));
+    }
+    Ok(sel)
 }
 fn by_placeholder(text: &str, o: &Option<Table>) -> Result<String> {
     Ok(format!(
@@ -175,6 +192,13 @@ impl UserData for Locator {
         m.add_meta_method("__tostring", |_, t, ()| Ok(format!("Locator({})", t.sel)));
 
         m.add_method("locator", |_, t, sub: String| Ok(t.child(sub)));
+        // locator:frame_locator("iframe") -- an iframe inside this locator's scope.
+        m.add_method("frame_locator", |_, t, sub: String| {
+            Ok(FrameLocator {
+                page: t.page.clone(),
+                owner: format!("{} >> {}", t.sel, sub),
+            })
+        });
         m.add_method("first", |_, t, ()| Ok(t.child("nth=0".into())));
         m.add_method("last", |_, t, ()| Ok(t.child("nth=-1".into())));
         // nth(i) is 0-based, like Playwright.
@@ -252,6 +276,73 @@ impl UserData for Locator {
             t.page
                 .wait_for(&t.sel, &state, timeout_of(&t.page, &o)?)
                 .map_err(Into::into)
+        });
+    }
+}
+
+// ---- FrameLocator -------------------------------------------------------------
+
+/// Points at an `<iframe>`; everything chained from it runs inside that frame.
+#[derive(Clone)]
+struct FrameLocator {
+    page: Rc<Page>,
+    /// Selector of the iframe element itself (in its parent frame).
+    owner: String,
+}
+
+impl FrameLocator {
+    fn inside(&self, sub: String) -> Locator {
+        Locator {
+            page: self.page.clone(),
+            sel: format!("{} >> internal:control=enter-frame >> {}", self.owner, sub),
+        }
+    }
+    fn narrowed(&self, sub: &str) -> FrameLocator {
+        FrameLocator {
+            page: self.page.clone(),
+            owner: format!("{} >> {}", self.owner, sub),
+        }
+    }
+}
+
+impl UserData for FrameLocator {
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_meta_method("__tostring", |_, t, ()| {
+            Ok(format!("FrameLocator({})", t.owner))
+        });
+        // The <iframe> element as a locator (in the parent frame).
+        m.add_method("owner", |_, t, ()| {
+            Ok(Locator {
+                page: t.page.clone(),
+                sel: t.owner.clone(),
+            })
+        });
+        m.add_method("locator", |_, t, sub: String| Ok(t.inside(sub)));
+        m.add_method("frame_locator", |_, t, sub: String| {
+            Ok(FrameLocator {
+                page: t.page.clone(),
+                owner: format!("{} >> internal:control=enter-frame >> {}", t.owner, sub),
+            })
+        });
+        // Pick among several matching iframes (0-based nth, like Playwright).
+        m.add_method("first", |_, t, ()| Ok(t.narrowed("nth=0")));
+        m.add_method("last", |_, t, ()| Ok(t.narrowed("nth=-1")));
+        m.add_method("nth", |_, t, i: i64| Ok(t.narrowed(&format!("nth={i}"))));
+        m.add_method("get_by_text", |_, t, (s, o): (String, Option<Table>)| {
+            Ok(t.inside(by_text(&s, &o)?))
+        });
+        m.add_method("get_by_label", |_, t, (s, o): (String, Option<Table>)| {
+            Ok(t.inside(by_label(&s, &o)?))
+        });
+        m.add_method("get_by_role", |_, t, (s, o): (String, Option<Table>)| {
+            Ok(t.inside(by_role(&s, &o)?))
+        });
+        m.add_method(
+            "get_by_placeholder",
+            |_, t, (s, o): (String, Option<Table>)| Ok(t.inside(by_placeholder(&s, &o)?)),
+        );
+        m.add_method("get_by_test_id", |_, t, s: String| {
+            Ok(t.inside(by_test_id(&s)))
         });
     }
 }
@@ -410,6 +501,13 @@ impl UserData for PageUd {
         });
 
         m.add_method("locator", |_, t, sel: String| Ok(t.loc(sel)));
+        // page:frame_locator('iframe[name="filter"]'):get_by_role("button", { name = "Clear" }):click()
+        m.add_method("frame_locator", |_, t, sel: String| {
+            Ok(FrameLocator {
+                page: t.0.clone(),
+                owner: sel,
+            })
+        });
         m.add_method("get_by_text", |_, t, (s, o): (String, Option<Table>)| {
             Ok(t.loc(by_text(&s, &o)?))
         });

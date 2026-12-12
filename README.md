@@ -40,9 +40,10 @@ context:new_page()  context:close()  context.id            -- isolated cookies/s
 
 page:go(url, {wait_until="load"|"domcontentloaded"|"networkidle"|"commit", timeout=})
 page:url() :title() :content() :evaluate(js) :screenshot{path=,full_page=,format=,quality=} :close()
-page:locator(sel)  :get_by_text/_label/_role/_placeholder/_test_id
+page:locator(sel)  :get_by_text/_label/_role/_placeholder/_test_id   :frame_locator(sel)
 page:click(sel) :fill(sel, text) :wait_for_selector(sel, {state=}) :press(key) :set_default_timeout(ms)
-locator: :locator :first :last :nth :get_by_*  :click :dblclick :hover :fill :focus :press
+frame_locator: :locator :get_by_* :frame_locator :first :last :nth :owner     -- see Iframes
+locator: :locator :frame_locator :first :last :nth :get_by_*  :click :dblclick :hover :fill :focus :press
          :inner_text :text_content :inner_html :input_value :get_attribute :count :is_visible :wait_for
 ```
 
@@ -78,9 +79,42 @@ function rpa.Page:title_upper() return self:title():upper() end
   **raises** on timeout (spyweb returned `true, info` / `nil, err`).
 * spyweb's `os.clock()`-based polling loops measured CPU time, not wall time;
   helpers here use `rpa.now()` (monotonic ms).
-* Not yet ported: `ws://`-only (no `wss://`, so remote CDP services such as
-  Cloudflare Browser Rendering don't work yet), no custom headers on `connect`,
+* Not ported: `wss://` and custom headers on `connect` (local automation only),
   `browser:attach_session` / `wait_session_event`, `browser:wait_event`.
+
+## Roles
+
+`get_by_role(role, opts)` and the `role=` selector use Playwright's own role engine
+(ARIA roles, implicit roles, accessible names). Options: `name`, `exact`, `checked`,
+`disabled`, `expanded`, `include_hidden`, `level`, `pressed`, `selected`.
+
+```lua
+page:get_by_role("link", { name = "Email" }):click()      -- C#: GetByRole(AriaRole.Link, new() { Name = "Email" })
+page:locator('role=link[name="Email"]'):click()            -- same, selector form
+```
+
+Matching follows Playwright exactly: `get_by_role` names are case-insensitive
+substrings unless `exact = true`; in the `role=` selector a bare `name="Email"` is an
+exact, case-sensitive match, `name="email"i` ignores case, and `name=/regex/i` is a regex.
+
+## Iframes
+
+Cross-origin and same-origin iframes, nested iframes, and iframes that navigate or appear
+late all work, with Playwright's auto-waiting inside the frame. Out-of-process (cross-site)
+iframes are attached automatically.
+
+```lua
+-- C#: await page2.FrameLocator("iframe[name=\"filter\"]").GetByRole(AriaRole.Button, new() { Name = "Clear" }).ClickAsync();
+page2:frame_locator('iframe[name="filter"]'):get_by_role("button", { name = "Clear" }):click()
+
+-- nested, and chained from a locator
+page:frame_locator("iframe#outer"):frame_locator("iframe#inner"):locator("#ok"):click()
+page:locator("#panel"):frame_locator("iframe"):first():get_by_label("City"):fill("Oslo")
+```
+
+A frame locator is strict like a Playwright one: if its selector matches several iframes,
+actions fail until you narrow it with `:first()`, `:last()` or `:nth(i)`. The selector
+string form `iframe >> internal:control=enter-frame >> <selector>` works anywhere a selector does.
 
 ## Gotchas
 
@@ -97,6 +131,8 @@ cargo build --release                                        # Lua 5.4 (default)
 cargo build --release --no-default-features --features lua53 # lua51 … lua55
 RPA_NO_SANDBOX=1 lua5.4 tests/test.lua "./target/release/lib?.so"   # Playwright-style layer
 RPA_NO_SANDBOX=1 lua5.4 tests/cdp.lua  "./target/release/lib?.so"   # raw CDP + helpers
+RPA_NO_SANDBOX=1 lua5.4 tests/roles.lua  "./target/release/lib?.so"  # role engine
+RPA_NO_SANDBOX=1 lua5.4 tests/frames.lua "./target/release/lib?.so"  # iframes (needs python3 + curl)
 ```
 
 Release binaries are built per Lua version for Linux x64 and Windows x64/x86 by
@@ -104,11 +140,10 @@ pushing a `v*` tag (same workflow as lua-xlsx).
 
 ## Roadmap
 
-Carried over from the webauto spike: iframes (biggest gap), `page:on(...)` events,
+Carried over from the webauto spike: `page:on(...)` events, frame-level `evaluate`,
 downloads/popups, real keyboard and `select_option`/`check`, network interception,
-trace mode. From spyweb: `wss://` + headers, session-level calls, `Fetch.fulfillRequest`
-helpers. Toolkit: share conventions with lua-xlsx (options tables, error style,
-release layout) and add recipes combining the two.
+trace mode. From spyweb: session-level calls, `Fetch.fulfillRequest` helpers. lua-xlsx stays a separate, independent module; lua-rpa shares its conventions
+(options tables, error style, release layout).
 
 ## Credits and licences
 

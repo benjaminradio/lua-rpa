@@ -49,6 +49,40 @@ fn js_error(details: &Value) -> Error {
     Error::new(Kind::Js, msg)
 }
 
+#[derive(Clone)]
+struct FrameInfo {
+    parent: Option<String>,
+    /// The CDP session that serves this frame (the page's, or an OOPIF's).
+    session: String,
+}
+
+/// (main-viewport point, frame-local point)
+type ClickPoints = ((f64, f64), (f64, f64));
+
+/// An element in some frame. Object ids are only valid on the session that made them.
+#[derive(Clone)]
+pub struct Handle {
+    obj: String,
+    session: String,
+    frame: String,
+}
+
+/// Selector part that Playwright uses to step into the iframe the previous part matched.
+const ENTER_FRAME: &str = "internal:control=enter-frame";
+
+/// Split `a >> internal:control=enter-frame >> b` into `["a", "b"]`.
+fn frame_segments(selector: &str) -> Vec<String> {
+    selector
+        .split(ENTER_FRAME)
+        .map(|part| {
+            let t = part.trim();
+            let t = t.strip_suffix(">>").unwrap_or(t).trim();
+            let t = t.strip_prefix(">>").unwrap_or(t).trim();
+            t.to_string()
+        })
+        .collect()
+}
+
 pub enum Step<T> {
     Done(T),
     Retry(String),
@@ -62,8 +96,13 @@ struct State {
     /// Recent raw CDP events (for `wait_event`), oldest first, with a sequence number.
     events: VecDeque<(u64, Event)>,
     event_seq: u64,
-    /// Execution context of our isolated world in the main frame (injected script lives here).
-    ctx: Option<i64>,
+    /// Utility-world execution context per frame id: (owning session, context id).
+    /// The injected script lives there.
+    ctxs: HashMap<String, (String, i64)>,
+    /// Every frame we know of, main frame included.
+    frames: HashMap<String, FrameInfo>,
+    /// Sessions of out-of-process iframes (cross-site iframes get their own target).
+    child_sessions: HashMap<String, String>, // session id -> root frame id
     /// Lifecycle events seen per loader id (main frame only).
     lifecycle: HashMap<String, HashSet<String>>,
     timeout: Option<Duration>,
@@ -137,13 +176,20 @@ impl Page {
             .as_str()
             .ok_or_else(|| Error::other("no main frame"))?
             .to_string();
-        Ok(Rc::new(Page {
+        let page = Rc::new(Page {
             browser: browser.clone(),
-            session,
+            session: session.clone(),
             target_id: target_id.to_string(),
             main_frame,
             st: RefCell::new(State::default()),
-        }))
+        });
+        page.register_tree(&session, &tree["frameTree"], None);
+        // Cross-site iframes live in their own process and arrive as child targets.
+        let _ = call(
+            "Target.setAutoAttach",
+            json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }),
+        );
+        Ok(page)
     }
 
     pub fn default_timeout(&self) -> Duration {
@@ -237,55 +283,209 @@ impl Page {
         Ok(())
     }
 
-    /// Fold queued CDP events into page state.
-    fn sync(&self) {
-        let events = self.browser.borrow_mut().conn.drain(&self.session);
-        let mut st = self.st.borrow_mut();
-        for ev in events {
-            st.event_seq += 1;
-            let seq = st.event_seq;
-            if st.events.len() >= MAX_USER_EVENTS {
-                st.events.pop_front();
-            }
-            st.events.push_back((seq, ev.clone()));
-            match ev.method.as_str() {
-                "Page.lifecycleEvent" if ev.params["frameId"] == self.main_frame.as_str() => {
-                    let loader = ev.params["loaderId"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_string();
-                    let name = ev.params["name"].as_str().unwrap_or_default().to_string();
-                    st.lifecycle.entry(loader).or_default().insert(name);
-                }
-                "Runtime.executionContextDestroyed" => {
-                    if ev.params["executionContextId"].as_i64() == st.ctx {
-                        st.ctx = None;
-                    }
-                }
-                "Runtime.executionContextsCleared" => st.ctx = None,
-                "Page.frameRequestedNavigation" | "Page.frameStartedNavigating"
-                    if ev.params["frameId"] == self.main_frame.as_str() =>
-                {
-                    st.nav_requested += 1;
-                }
-                "Page.frameNavigated" if ev.params["frame"]["id"] == self.main_frame.as_str() => {
-                    st.nav_committed += 1;
-                }
-                "Page.navigatedWithinDocument"
-                    if ev.params["frameId"] == self.main_frame.as_str() =>
-                {
-                    st.nav_committed += 1;
-                }
-                _ => {}
+    /// Record frames from a `Page.getFrameTree` result.
+    fn register_tree(&self, session: &str, node: &Value, parent: Option<&str>) {
+        let Some(id) = node["frame"]["id"].as_str() else {
+            return;
+        };
+        {
+            let mut st = self.st.borrow_mut();
+            let e = st
+                .frames
+                .entry(id.to_string())
+                .or_insert_with(|| FrameInfo {
+                    parent: parent.map(String::from),
+                    session: session.to_string(),
+                });
+            if e.parent.is_none() {
+                e.parent = parent.map(String::from);
             }
         }
-        if st.lifecycle.len() > 64 {
-            st.lifecycle.clear(); // old loaders are irrelevant; keep memory bounded
+        for c in node["childFrames"].as_array().into_iter().flatten() {
+            self.register_tree(session, c, Some(id));
         }
     }
 
-    fn evaluate_raw(
+    /// Start driving an out-of-process iframe's session.
+    fn setup_child(&self, session: &str, target_id: &str) {
+        let call = |m: &str, p: Value| {
+            self.browser
+                .borrow_mut()
+                .conn
+                .call(Some(session), m, p, CALL_TIMEOUT)
+        };
+        for (m, p) in [
+            ("Page.enable", json!({})),
+            ("Runtime.enable", json!({})),
+            ("Page.setLifecycleEventsEnabled", json!({ "enabled": true })),
+            (
+                "Emulation.setFocusEmulationEnabled",
+                json!({ "enabled": true }),
+            ),
+            (
+                "Target.setAutoAttach",
+                json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }),
+            ),
+        ] {
+            let _ = call(m, p);
+        }
+        if let Ok(tree) = call("Page.getFrameTree", json!({})) {
+            // The child's root frame id is its target id; its parent is whatever
+            // the embedding page already told us.
+            let parent = self
+                .st
+                .borrow()
+                .frames
+                .get(target_id)
+                .and_then(|f| f.parent.clone());
+            self.register_tree(session, &tree["frameTree"], parent.as_deref());
+            if let Some(f) = self.st.borrow_mut().frames.get_mut(target_id) {
+                f.session = session.to_string();
+            }
+        }
+    }
+
+    /// Fold queued CDP events into page state.
+    fn sync(&self) {
+        let mut attach: Vec<(String, String)> = Vec::new();
+        let mut detach: Vec<String> = Vec::new();
+        let mut sessions = vec![self.session.clone()];
+        sessions.extend(self.st.borrow().child_sessions.keys().cloned());
+        for sess in sessions {
+            let events = self.browser.borrow_mut().conn.drain(&sess);
+            let is_page = sess == self.session;
+            let mut st = self.st.borrow_mut();
+            for ev in events {
+                if is_page {
+                    st.event_seq += 1;
+                    let seq = st.event_seq;
+                    if st.events.len() >= MAX_USER_EVENTS {
+                        st.events.pop_front();
+                    }
+                    st.events.push_back((seq, ev.clone()));
+                }
+                let pr = &ev.params;
+                match ev.method.as_str() {
+                    "Page.lifecycleEvent" if pr["frameId"] == self.main_frame.as_str() => {
+                        let loader = pr["loaderId"].as_str().unwrap_or_default().to_string();
+                        let name = pr["name"].as_str().unwrap_or_default().to_string();
+                        st.lifecycle.entry(loader).or_default().insert(name);
+                    }
+                    "Runtime.executionContextDestroyed" => {
+                        let id = pr["executionContextId"].as_i64();
+                        st.ctxs.retain(|_, (s, c)| !(*s == sess && Some(*c) == id));
+                    }
+                    "Runtime.executionContextsCleared" => st.ctxs.retain(|_, (s, _)| *s != sess),
+                    "Page.frameAttached" => {
+                        if let Some(id) = pr["frameId"].as_str() {
+                            let parent = pr["parentFrameId"].as_str().map(String::from);
+                            let e = st
+                                .frames
+                                .entry(id.to_string())
+                                .or_insert_with(|| FrameInfo {
+                                    parent: parent.clone(),
+                                    session: sess.clone(),
+                                });
+                            if e.parent.is_none() {
+                                e.parent = parent;
+                            }
+                        }
+                    }
+                    "Page.frameDetached" if pr["reason"] != "swap" => {
+                        if let Some(id) = pr["frameId"].as_str() {
+                            st.frames.remove(id);
+                            st.ctxs.remove(id);
+                        }
+                    }
+                    "Page.frameRequestedNavigation" | "Page.frameStartedNavigating"
+                        if pr["frameId"] == self.main_frame.as_str() =>
+                    {
+                        st.nav_requested += 1;
+                    }
+                    "Page.frameNavigated" => {
+                        if let Some(id) = pr["frame"]["id"].as_str() {
+                            let parent = pr["frame"]["parentId"].as_str().map(String::from);
+                            let e = st
+                                .frames
+                                .entry(id.to_string())
+                                .or_insert_with(|| FrameInfo {
+                                    parent: parent.clone(),
+                                    session: sess.clone(),
+                                });
+                            if e.parent.is_none() {
+                                e.parent = parent;
+                            }
+                            if id == self.main_frame {
+                                st.nav_committed += 1;
+                            }
+                        }
+                    }
+                    "Page.navigatedWithinDocument" if pr["frameId"] == self.main_frame.as_str() => {
+                        st.nav_committed += 1;
+                    }
+                    "Target.attachedToTarget" => {
+                        let sid = pr["sessionId"].as_str().unwrap_or_default().to_string();
+                        let tid = pr["targetInfo"]["targetId"].as_str().unwrap_or_default();
+                        if pr["targetInfo"]["type"] == "iframe" {
+                            st.child_sessions.insert(sid.clone(), tid.to_string());
+                            let e = st
+                                .frames
+                                .entry(tid.to_string())
+                                .or_insert_with(|| FrameInfo {
+                                    parent: None,
+                                    session: sid.clone(),
+                                });
+                            e.session = sid.clone();
+                            attach.push((sid, tid.to_string()));
+                        } else {
+                            detach.push(sid); // workers etc.: not ours to drive
+                        }
+                    }
+                    "Target.detachedFromTarget" => {
+                        if let Some(sid) = pr["sessionId"].as_str() {
+                            st.child_sessions.remove(sid);
+                            st.frames.retain(|_, f| f.session != sid);
+                            st.ctxs.retain(|_, (s, _)| s != sid);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if st.lifecycle.len() > 64 {
+                st.lifecycle.clear(); // old loaders are irrelevant; keep memory bounded
+            }
+        }
+        // Calls below may queue more events; the next sync picks them up.
+        for sid in detach {
+            let _ = self
+                .browser
+                .borrow_mut()
+                .call("Target.detachFromTarget", json!({ "sessionId": sid }));
+        }
+        for (sid, tid) in attach {
+            self.setup_child(&sid, &tid);
+        }
+    }
+
+    fn call_s(
         &self,
+        session: &str,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        self.browser.borrow_mut().conn.call(
+            Some(session),
+            method,
+            params,
+            timeout.max(Duration::from_millis(50)),
+        )
+    }
+
+    /// `Runtime.evaluate` on a session, optionally in a given context.
+    fn evaluate_in(
+        &self,
+        session: &str,
         ctx: Option<i64>,
         expr: &str,
         by_value: bool,
@@ -300,22 +500,47 @@ impl Page {
         if let Some(c) = ctx {
             p["contextId"] = json!(c);
         }
-        let r = self.call_t("Runtime.evaluate", p, timeout)?;
+        let r = self.call_s(session, "Runtime.evaluate", p, timeout)?;
         if let Some(d) = r.get("exceptionDetails") {
             return Err(js_error(d));
         }
         Ok(r["result"].clone())
     }
 
-    /// The isolated-world context holding Playwright's InjectedScript.
-    fn utility_ctx(&self) -> Result<i64> {
+    fn evaluate_raw(
+        &self,
+        ctx: Option<i64>,
+        expr: &str,
+        by_value: bool,
+        await_promise: bool,
+        timeout: Duration,
+    ) -> Result<Value> {
+        self.evaluate_in(&self.session, ctx, expr, by_value, await_promise, timeout)
+    }
+
+    fn frame_session(&self, frame: &str) -> Result<String> {
         self.sync();
-        if let Some(c) = self.st.borrow().ctx {
-            return Ok(c);
+        self.st
+            .borrow()
+            .frames
+            .get(frame)
+            .map(|f| f.session.clone())
+            .ok_or_else(|| Error::new(Kind::Protocol, "frame is not available (yet)"))
+    }
+
+    /// The isolated-world context holding Playwright's InjectedScript for `frame`.
+    fn utility_ctx(&self, frame: &str) -> Result<(String, i64)> {
+        let session = self.frame_session(frame)?;
+        if let Some((s, c)) = self.st.borrow().ctxs.get(frame) {
+            if *s == session {
+                return Ok((s.clone(), *c));
+            }
         }
-        let r = self.call(
+        let r = self.call_s(
+            &session,
             "Page.createIsolatedWorld",
-            json!({ "frameId": self.main_frame, "worldName": WORLD, "grantUniveralAccess": true }),
+            json!({ "frameId": frame, "worldName": WORLD, "grantUniveralAccess": true }),
+            CALL_TIMEOUT,
         )?;
         let id = r["executionContextId"]
             .as_i64()
@@ -329,20 +554,23 @@ impl Page {
         let expr = format!(
             "globalThis.__rpa = (() => {{ const module = {{}};\n{INJECTED}\n; return new (module.exports.InjectedScript())(globalThis, {opts}); }})(); true"
         );
-        self.evaluate_raw(Some(id), &expr, true, false, CALL_TIMEOUT)?;
-        self.st.borrow_mut().ctx = Some(id);
-        Ok(id)
+        self.evaluate_in(&session, Some(id), &expr, true, false, CALL_TIMEOUT)?;
+        self.st
+            .borrow_mut()
+            .ctxs
+            .insert(frame.to_string(), (session.clone(), id));
+        Ok((session, id))
     }
 
-    /// Run `f` with a live utility context, re-creating it if a navigation
-    /// destroyed it underneath us.
-    fn with_ctx<T>(&self, mut f: impl FnMut(i64) -> Result<T>) -> Result<T> {
+    /// Run `f` with a live utility context for `frame`, re-creating it if a
+    /// navigation destroyed it underneath us.
+    fn with_ctx<T>(&self, frame: &str, mut f: impl FnMut(&str, i64) -> Result<T>) -> Result<T> {
         let mut last = Error::other("execution context unavailable");
         for _ in 0..3 {
-            let ctx = self.utility_ctx()?;
-            match f(ctx) {
+            let (session, ctx) = self.utility_ctx(frame)?;
+            match f(&session, ctx) {
                 Err(e) if e.is_context_lost() => {
-                    self.st.borrow_mut().ctx = None;
+                    self.st.borrow_mut().ctxs.remove(frame);
                     last = e;
                 }
                 r => return r,
@@ -393,36 +621,98 @@ impl Page {
 
     // ---- element plumbing ----------------------------------------------
 
-    /// Resolve a Playwright selector to an element handle (RemoteObject id).
-    fn resolve(&self, selector: &str, strict: bool) -> Result<Option<String>> {
-        self.with_ctx(|ctx| {
+    /// Evaluate one selector part in `frame`; `None` if nothing matches.
+    fn query_in(&self, frame: &str, selector: &str, strict: bool) -> Result<Option<Handle>> {
+        self.with_ctx(frame, |session, ctx| {
             let expr = format!(
                 "(() => {{ const i = globalThis.__rpa; return i.querySelector(i.parseSelector({}), document, {strict}); }})()",
                 quote(selector)
             );
-            let r = self.evaluate_raw(Some(ctx), &expr, false, false, CALL_TIMEOUT)?;
-            Ok(r["objectId"].as_str().map(String::from))
+            let r = self.evaluate_in(session, Some(ctx), &expr, false, false, CALL_TIMEOUT)?;
+            Ok(r["objectId"].as_str().map(|o| Handle {
+                obj: o.to_string(),
+                session: session.to_string(),
+                frame: frame.to_string(),
+            }))
         })
     }
 
-    fn release(&self, object_id: &str) {
-        let _ = self.call("Runtime.releaseObject", json!({ "objectId": object_id }));
+    /// The frame an `<iframe>`/`<frame>` element hosts.
+    fn content_frame(&self, h: &Handle) -> Result<Option<String>> {
+        let d = self.call_s(
+            &h.session,
+            "DOM.describeNode",
+            json!({ "objectId": h.obj }),
+            CALL_TIMEOUT,
+        )?;
+        let name = d["node"]["nodeName"].as_str().unwrap_or_default();
+        if !name.eq_ignore_ascii_case("iframe") && !name.eq_ignore_ascii_case("frame") {
+            return Err(Error::other(format!(
+                "selector resolved to <{}>, not an iframe, but the next part steps into a frame",
+                name.to_ascii_lowercase()
+            )));
+        }
+        Ok(d["node"]["frameId"].as_str().map(String::from))
+    }
+
+    /// Walk the `>> internal:control=enter-frame >>` chain and return the frame
+    /// the final selector part runs in (and that part). `None`: a frame on the
+    /// way does not exist (yet).
+    fn locate(&self, selector: &str) -> Result<Option<(String, String)>> {
+        let segs = frame_segments(selector);
+        let mut frame = self.main_frame.clone();
+        for seg in &segs[..segs.len() - 1] {
+            let Some(h) = self.query_in(&frame, seg, true)? else {
+                return Ok(None);
+            };
+            let child = self.content_frame(&h);
+            self.release(&h);
+            match child? {
+                Some(f) => {
+                    self.sync();
+                    if !self.st.borrow().frames.contains_key(&f) {
+                        return Ok(None);
+                    }
+                    frame = f;
+                }
+                None => return Ok(None),
+            }
+        }
+        Ok(Some((frame, segs[segs.len() - 1].clone())))
+    }
+
+    /// Resolve a Playwright selector (possibly crossing iframes) to an element handle.
+    fn resolve(&self, selector: &str, strict: bool) -> Result<Option<Handle>> {
+        match self.locate(selector)? {
+            Some((frame, part)) => self.query_in(&frame, &part, strict),
+            None => Ok(None),
+        }
+    }
+
+    fn release(&self, h: &Handle) {
+        let _ = self.call_s(
+            &h.session,
+            "Runtime.releaseObject",
+            json!({ "objectId": h.obj }),
+            CALL_TIMEOUT,
+        );
     }
 
     /// Call `decl` with `this` = the element; returns the by-value result.
     fn call_on(
         &self,
-        object_id: &str,
+        h: &Handle,
         decl: &str,
         args: &[Value],
         await_promise: bool,
         timeout: Duration,
     ) -> Result<Value> {
         let arguments: Vec<Value> = args.iter().map(|a| json!({ "value": a })).collect();
-        let r = self.call_t(
+        let r = self.call_s(
+            &h.session,
             "Runtime.callFunctionOn",
             json!({
-                "objectId": object_id, "functionDeclaration": decl, "arguments": arguments,
+                "objectId": h.obj, "functionDeclaration": decl, "arguments": arguments,
                 "returnByValue": true, "awaitPromise": await_promise
             }),
             timeout,
@@ -434,12 +724,12 @@ impl Page {
     }
 
     /// `Some(reason)` if the element is not (yet) in all `states`.
-    fn missing_state(&self, obj: &str, states: &[&str], left: Duration) -> Result<Option<String>> {
+    fn missing_state(&self, h: &Handle, states: &[&str], left: Duration) -> Result<Option<String>> {
         if states.is_empty() {
             return Ok(None);
         }
         let r = self.call_on(
-            obj,
+            h,
             "async function(s) { return await globalThis.__rpa.checkElementStates(this, s, true); }",
             &[json!(states)],
             true,
@@ -464,27 +754,73 @@ impl Page {
         timeout: Duration,
         what: &str,
         states: &[&str],
-        mut act: impl FnMut(&str, Duration) -> Result<Step<T>>,
+        mut act: impl FnMut(&Handle, Duration) -> Result<Step<T>>,
     ) -> Result<T> {
         self.retry(timeout, &format!("{what} {selector}"), |left| {
-            let Some(obj) = self.resolve(selector, true)? else {
+            let Some(h) = self.resolve(selector, true)? else {
                 return Ok(Step::Retry(format!("waiting for {selector}")));
             };
             let out = (|| {
-                if let Some(reason) = self.missing_state(&obj, states, left)? {
+                if let Some(reason) = self.missing_state(&h, states, left)? {
                     return Ok(Step::Retry(reason));
                 }
-                act(&obj, left)
+                act(&h, left)
             })();
-            self.release(&obj);
+            self.release(&h);
             out
         })
     }
 
-    /// A point in the element's first non-degenerate quad, in viewport CSS pixels.
-    fn clickable_point(&self, obj: &str) -> Result<Option<(f64, f64)>> {
-        let quads = self.call("DOM.getContentQuads", json!({ "objectId": obj }))?;
-        let m = self.call("Page.getLayoutMetrics", json!({}))?;
+    /// Where a session's coordinate space starts, in main-viewport CSS pixels.
+    /// The page's own session is the main viewport; an out-of-process iframe
+    /// reports coordinates relative to itself.
+    fn space_origin(&self, session: &str) -> Result<(f64, f64)> {
+        if session == self.session {
+            return Ok((0.0, 0.0));
+        }
+        let root = self.st.borrow().child_sessions.get(session).cloned();
+        match root {
+            Some(id) => self.frame_origin(&id),
+            None => Ok((0.0, 0.0)),
+        }
+    }
+
+    /// Top-left of a frame's viewport, in main-viewport CSS pixels.
+    fn frame_origin(&self, frame: &str) -> Result<(f64, f64)> {
+        let info = self.st.borrow().frames.get(frame).cloned();
+        let Some(parent) = info.and_then(|i| i.parent) else {
+            return Ok((0.0, 0.0));
+        };
+        let psession = self.frame_session(&parent)?;
+        let owner = self.call_s(
+            &psession,
+            "DOM.getFrameOwner",
+            json!({ "frameId": frame }),
+            CALL_TIMEOUT,
+        )?;
+        let bm = self.call_s(
+            &psession,
+            "DOM.getBoxModel",
+            json!({ "backendNodeId": owner["backendNodeId"] }),
+            CALL_TIMEOUT,
+        )?;
+        let c = &bm["model"]["content"];
+        let (x, y) = (c[0].as_f64().unwrap_or(0.0), c[1].as_f64().unwrap_or(0.0));
+        let (ox, oy) = self.space_origin(&psession)?;
+        Ok((x + ox, y + oy))
+    }
+
+    /// A point in the element's first non-degenerate quad. Returns the point in
+    /// main-viewport pixels (where input is dispatched) and in the element's
+    /// own frame (where hit-testing runs).
+    fn clickable_point(&self, h: &Handle) -> Result<Option<ClickPoints>> {
+        let quads = self.call_s(
+            &h.session,
+            "DOM.getContentQuads",
+            json!({ "objectId": h.obj }),
+            CALL_TIMEOUT,
+        )?;
+        let m = self.call_s(&h.session, "Page.getLayoutMetrics", json!({}), CALL_TIMEOUT)?;
         let vw = m["cssLayoutViewport"]["clientWidth"]
             .as_f64()
             .unwrap_or(0.0);
@@ -510,7 +846,14 @@ impl Page {
             }
             if (area / 2.0).abs() > 0.99 {
                 let (sx, sy) = pts.iter().fold((0.0, 0.0), |s, p| (s.0 + p.0, s.1 + p.1));
-                return Ok(Some((sx / 4.0, sy / 4.0)));
+                let (px, py) = (sx / 4.0, sy / 4.0);
+                if h.frame == self.main_frame {
+                    return Ok(Some(((px, py), (px, py))));
+                }
+                let (so_x, so_y) = self.space_origin(&h.session)?;
+                let main = (px + so_x, py + so_y);
+                let (fo_x, fo_y) = self.frame_origin(&h.frame)?;
+                return Ok(Some((main, (main.0 - fo_x, main.1 - fo_y))));
             }
         }
         Ok(None)
@@ -601,19 +944,21 @@ impl Page {
 
     pub fn click(&self, selector: &str, timeout: Duration, o: &ClickOpts) -> Result<()> {
         let what = if o.hover_only { "hovering" } else { "clicking" };
-        self.with_element(selector, timeout, what, &["visible", "enabled", "stable"], |obj, left| {
+        self.with_element(selector, timeout, what, &["visible", "enabled", "stable"], |h, left| {
             // Stale/invalid-layout errors here are Protocol errors => retried.
-            self.call("DOM.scrollIntoViewIfNeeded", json!({ "objectId": obj }))?;
-            let Some((x, y)) = self.clickable_point(obj)? else {
+            self.call_s(&h.session, "DOM.scrollIntoViewIfNeeded", json!({ "objectId": h.obj }), left)?;
+            let Some(((x, y), (lx, ly))) = self.clickable_point(h)? else {
                 return Ok(Step::Retry("element has no clickable area in the viewport".into()));
             };
             // Ensure the element is what's under the pointer, and keep it
             // that way for the duration of the click (blocks events that
             // would hit something else if the page shifts underneath us).
+            // Hit testing happens in the element's own frame (lx, ly);
+            // the mouse is dispatched on the page in main-viewport pixels (x, y).
             let setup = self.call_on(
-                obj,
+                h,
                 "function(x, y) { const i = globalThis.__rpa; const r = i.setupHitTargetInterceptor(this, 'mouse', { x, y }, false); if (typeof r === 'string') return r; globalThis.__rpa_hit = r; return 'ok'; }",
-                &[json!(x), json!(y)],
+                &[json!(lx), json!(ly)],
                 false,
                 left,
             )?;
@@ -642,7 +987,7 @@ impl Page {
                 Ok(())
             })();
             let stop = self.call_on(
-                obj,
+                h,
                 "function() { const h = globalThis.__rpa_hit; globalThis.__rpa_hit = undefined; return h ? h.stop() : 'done'; }",
                 &[],
                 false,
@@ -671,9 +1016,9 @@ impl Page {
             timeout,
             "filling",
             &["visible", "enabled", "editable"],
-            |obj, left| {
+            |h, left| {
                 let r = self.call_on(
-                    obj,
+                    h,
                     "function(v) { return globalThis.__rpa.fill(this, v); }",
                     &[json!(text)],
                     false,
@@ -696,9 +1041,9 @@ impl Page {
     }
 
     pub fn focus(&self, selector: &str, timeout: Duration) -> Result<()> {
-        self.with_element(selector, timeout, "focusing", &[], |obj, left| {
+        self.with_element(selector, timeout, "focusing", &[], |h, left| {
             let r = self.call_on(
-                obj,
+                h,
                 "function() { return globalThis.__rpa.focusNode(this, true); }",
                 &[],
                 false,
@@ -720,34 +1065,37 @@ impl Page {
         args: &[Value],
         timeout: Duration,
     ) -> Result<Value> {
-        self.with_element(selector, timeout, "reading", &[], |obj, left| {
-            Ok(Step::Done(self.call_on(obj, decl, args, false, left)?))
+        self.with_element(selector, timeout, "reading", &[], |h, left| {
+            Ok(Step::Done(self.call_on(h, decl, args, false, left)?))
         })
     }
 
     pub fn count(&self, selector: &str) -> Result<i64> {
-        self.with_ctx(|ctx| {
+        let Some((frame, part)) = self.locate(selector)? else {
+            return Ok(0);
+        };
+        self.with_ctx(&frame, |session, ctx| {
             let expr = format!(
                 "(() => {{ const i = globalThis.__rpa; return i.querySelectorAll(i.parseSelector({}), document).length; }})()",
-                quote(selector)
+                quote(&part)
             );
-            let r = self.evaluate_raw(Some(ctx), &expr, true, false, CALL_TIMEOUT)?;
+            let r = self.evaluate_in(session, Some(ctx), &expr, true, false, CALL_TIMEOUT)?;
             Ok(r["value"].as_i64().unwrap_or(0))
         })
     }
 
     pub fn is_visible(&self, selector: &str) -> Result<bool> {
-        let Some(obj) = self.resolve(selector, true)? else {
+        let Some(h) = self.resolve(selector, true)? else {
             return Ok(false);
         };
         let r = self.call_on(
-            &obj,
+            &h,
             "function() { return globalThis.__rpa.elementState(this, 'visible', true).matches; }",
             &[],
             false,
             CALL_TIMEOUT,
         );
-        self.release(&obj);
+        self.release(&h);
         Ok(r? == true)
     }
 

@@ -38,6 +38,8 @@ jobs:
         run: |
           ${{ matrix.pkg }} tests/test.lua "./target/release/lib?.so"
           ${{ matrix.pkg }} tests/cdp.lua "./target/release/lib?.so"
+          ${{ matrix.pkg }} tests/roles.lua "./target/release/lib?.so"
+          ${{ matrix.pkg }} tests/frames.lua "./target/release/lib?.so"
       - name: Test (attach to a running Chrome)
         run: |
           google-chrome --headless=new --no-sandbox --remote-debugging-port=9222 \

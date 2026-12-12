@@ -1,0 +1,12 @@
+<!doctype html><title>inner</title>
+<body style="margin:0">
+<div style="height:20px"></div>
+<label>City <input id="city" value="Paris"></label>
+<button id="clear" style="margin-left:20px;width:80px;height:30px"
+  onclick="document.getElementById('city').value='';document.getElementById('out').textContent='cleared'">Clear</button>
+<a href="inner2.html" id="next">Next page</a>
+<div id="out"></div>
+<div style="height:600px"></div>
+<button id="far" onclick="document.getElementById('out').textContent='far clicked'">Far away</button>
+<script>setTimeout(()=>{const b=document.createElement('button');b.textContent='Late';
+  b.onclick=()=>document.getElementById('out').textContent='late clicked';document.body.prepend(b);},500)</script>
