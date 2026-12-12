@@ -2,7 +2,7 @@
 
 ## What is verified
 
-Tested in CI-style runs on **Linux x64, Chrome 158, Lua 5.4** (launch mode). 176 assertions:
+Tested in CI-style runs on **Linux x64, Chrome 158, Lua 5.4** (launch mode). 200 assertions:
 
 | Suite | Covers |
 |---|---|
@@ -11,6 +11,7 @@ Tested in CI-style runs on **Linux x64, Chrome 158, Lua 5.4** (launch mode). 176
 | `tests/roles.lua` (18) | `get_by_role` options, `role=` selectors |
 | `tests/frames.lua` (41) | iframes: same-process and cross-site (OOPIF), nested, navigating, late |
 | `tests/downloads.lua` (19) | `expect_download`, `save_as`, slow/iframe/navigation/blob downloads |
+| `tests/select.lua` (24) | `select_option`: label/value/index/string, multi, clear, late options, disabled, iframe |
 | `tests/popups.lua` (15) | `expect_popup` (window.open, `_blank`, noopener, waiter form), `wait_for_load_state`, downloads in a popup |
 
 ## Not verified yet (please watch for these in live use)
@@ -37,7 +38,7 @@ Tested in CI-style runs on **Linux x64, Chrome 158, Lua 5.4** (launch mode). 176
    `page:on_dialog(fn)` / `expect_dialog` to accept, dismiss, or answer a prompt.
 3. **Navigation.** `reload`, `go_back`, `go_forward`, `wait_for_url` as a native auto-waiting
    call, `expect_navigation`. (`wait_for_load_state` is done.)
-4. **Input.** `select_option`, `check`/`uncheck`, `set_input_files` (uploads), full keyboard
+4. **Input.** `check`/`uncheck`, `set_input_files` (uploads), full keyboard
    (modifiers, `Control+A`, F-keys, `type` with delay), `drag_and_drop`, mouse wheel.
 5. **Session reuse.** Save/load storage state (cookies + localStorage) so a login can be
    reused; documented persistent profile via `user_data_dir`.

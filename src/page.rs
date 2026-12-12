@@ -1245,6 +1245,46 @@ impl Page {
         )
     }
 
+    /// Select options of a `<select>`. Each entry is `{valueOrLabel|value|label|index}`.
+    /// Waits (like Playwright) until the element is enabled and the options exist.
+    /// Returns the values that ended up selected.
+    pub fn select_option(
+        &self,
+        selector: &str,
+        options: &[Value],
+        timeout: Duration,
+    ) -> Result<Vec<String>> {
+        self.with_element(
+            selector,
+            timeout,
+            "selecting option in",
+            &["visible", "enabled"],
+            |h, left| {
+                let r = self.call_on(
+                    h,
+                    "function(o) { return globalThis.__rpa.selectOptions(this, o); }",
+                    &[json!(options)],
+                    false,
+                    left,
+                )?;
+                match &r {
+                    Value::Array(vals) => Ok(Step::Done(
+                        vals.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect(),
+                    )),
+                    Value::String(e) if e == "error:optionsnotfound" => {
+                        Ok(Step::Retry("did not find some options".into()))
+                    }
+                    Value::String(e) if e == "error:optionnotenabled" => {
+                        Ok(Step::Retry("option being selected is not enabled".into()))
+                    }
+                    _ => Ok(Step::Retry("element is not attached to the DOM".into())),
+                }
+            },
+        )
+    }
+
     pub fn focus(&self, selector: &str, timeout: Duration) -> Result<()> {
         self.with_element(selector, timeout, "focusing", &[], |h, left| {
             let r = self.call_on(

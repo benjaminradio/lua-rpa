@@ -128,6 +128,56 @@ fn click_opts(o: &Option<Table>, count: u32, hover: bool) -> Result<ClickOpts> {
     })
 }
 
+/// Options for `select_option`: a string (value or label), a table
+/// `{ value=, label=, index= }` (index is 0-based, as in Playwright), or an array of those.
+fn select_specs(spec: &Value) -> Result<Vec<serde_json::Value>> {
+    fn one(v: &Value) -> Result<serde_json::Value> {
+        match v {
+            Value::String(s) => Ok(json!({ "valueOrLabel": s.to_string_lossy().to_string() })),
+            Value::Table(t) => {
+                let mut o = serde_json::Map::new();
+                if let Some(x) = t.get::<Option<String>>("value")? {
+                    o.insert("value".into(), json!(x));
+                }
+                if let Some(x) = t.get::<Option<String>>("label")? {
+                    o.insert("label".into(), json!(x));
+                }
+                if let Some(x) = t.get::<Option<i64>>("index")? {
+                    o.insert("index".into(), json!(x));
+                }
+                if o.is_empty() {
+                    return Err(err(
+                        "select_option: an option table needs value, label or index",
+                    ));
+                }
+                Ok(serde_json::Value::Object(o))
+            }
+            other => Err(err(format!(
+                "select_option: expected a string or table, got {}",
+                other.type_name()
+            ))),
+        }
+    }
+    match spec {
+        Value::Table(t)
+            if t.contains_key("value")?
+                || t.contains_key("label")?
+                || t.contains_key("index")? =>
+        {
+            Ok(vec![one(spec)?])
+        }
+        Value::Table(t) => {
+            if t.raw_len() == 0 && t.pairs::<Value, Value>().next().is_some() {
+                return Err(err(
+                    "select_option: unknown option key(s); use value, label or index (or a list of options)",
+                ));
+            }
+            t.sequence_values::<Value>().map(|v| one(&v?)).collect()
+        }
+        other => Ok(vec![one(other)?]),
+    }
+}
+
 fn to_json(lua: &Lua, v: Value) -> Result<serde_json::Value> {
     match v {
         Value::Nil => Ok(json!({})),
@@ -245,6 +295,18 @@ impl UserData for Locator {
                 .focus(&t.sel, timeout_of(&t.page, &o)?)
                 .map_err(Into::into)
         });
+        // locator:select_option("Label or value")
+        // locator:select_option({ label = "Option" })  /  { value = "x" }  /  { index = 0 }
+        // locator:select_option({ "a", "b" })           -- several, for <select multiple>
+        // Returns the selected values.
+        m.add_method(
+            "select_option",
+            |_, t, (spec, o): (Value, Option<Table>)| {
+                t.page
+                    .select_option(&t.sel, &select_specs(&spec)?, timeout_of(&t.page, &o)?)
+                    .map_err(Into::into)
+            },
+        );
         m.add_method("press", |_, t, (key, o): (String, Option<Table>)| {
             t.page.focus(&t.sel, timeout_of(&t.page, &o)?)?;
             t.page.press_key(&key).map_err(Into::into)
@@ -754,6 +816,13 @@ impl UserData for PageUd {
             "fill",
             |_, t, (sel, text, o): (String, String, Option<Table>)| {
                 t.0.fill(&sel, &text, timeout_of(&t.0, &o)?)
+                    .map_err(Into::into)
+            },
+        );
+        m.add_method(
+            "select_option",
+            |_, t, (sel, spec, o): (String, Value, Option<Table>)| {
+                t.0.select_option(&sel, &select_specs(&spec)?, timeout_of(&t.0, &o)?)
                     .map_err(Into::into)
             },
         );

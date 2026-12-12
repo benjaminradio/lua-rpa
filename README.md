@@ -116,6 +116,22 @@ A frame locator is strict like a Playwright one: if its selector matches several
 actions fail until you narrow it with `:first()`, `:last()` or `:nth(i)`. The selector
 string form `iframe >> internal:control=enter-frame >> <selector>` works anywhere a selector does.
 
+## Select options
+
+```lua
+-- C#: await page.Locator("#country").SelectOptionAsync(new[] { new SelectOptionValue() { Label = "Norway" } });
+page:locator("#country"):select_option({ label = "Norway" })
+page:locator("#country"):select_option({ value = "NO" })       -- or { index = 0 } (0-based, as in Playwright)
+page:locator("#country"):select_option("Norway")                -- a string matches a value or a label
+page:locator("#tags"):select_option({ "a", "b" })               -- <select multiple>: replaces the selection
+page:locator("#tags"):select_option({})                         -- clears a multi-select
+page:select_option("#country", { label = "Norway" })            -- selector shortcut
+```
+
+It returns the selected values, fires `input`/`change`, and auto-waits until the select is visible and
+enabled and the option exists (so dependent dropdowns that fill in later work). A misspelled option key is an
+error rather than a silent "select nothing". Works inside iframes.
+
 ## Load state and popups
 
 ```lua
@@ -197,6 +213,7 @@ RPA_NO_SANDBOX=1 lua5.4 tests/roles.lua  "./target/release/lib?.so"  # role engi
 RPA_NO_SANDBOX=1 lua5.4 tests/frames.lua "./target/release/lib?.so"  # iframes (needs python3 + curl)
 RPA_NO_SANDBOX=1 lua5.4 tests/downloads.lua "./target/release/lib?.so" # downloads (needs python3 + curl)
 RPA_NO_SANDBOX=1 lua5.4 tests/popups.lua "./target/release/lib?.so"    # popups + load state (needs python3 + curl)
+RPA_NO_SANDBOX=1 lua5.4 tests/select.lua "./target/release/lib?.so"    # select_option
 ```
 
 Release binaries are built per Lua version for Linux x64 and Windows x64/x86 by
