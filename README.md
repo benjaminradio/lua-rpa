@@ -157,6 +157,8 @@ temporary directory (`allowAndName`), which also applies if you attached to your
 * Running as root / in a container needs `no_sandbox = true` (or `RPA_NO_SANDBOX=1`).
 * Env: `RPA_CHROME` / `CHROME` / `CHROME_PATH` choose the browser.
 
+See [ROADMAP.md](ROADMAP.md) for what is verified, what isn't, and what's next.
+
 ## Build and test
 
 ```sh
@@ -172,7 +174,7 @@ RPA_NO_SANDBOX=1 lua5.4 tests/downloads.lua "./target/release/lib?.so" # downloa
 Release binaries are built per Lua version for Linux x64 and Windows x64/x86 by
 pushing a `v*` tag (same workflow as lua-xlsx).
 
-## Roadmap
+## Roadmap (summary; details in ROADMAP.md)
 
 Carried over from the webauto spike: `page:on(...)` events, popup handling (and downloads from popups), frame-level `evaluate`,
 real keyboard and `select_option`/`check`, network interception,
