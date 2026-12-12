@@ -1,7 +1,7 @@
 //! A browser connection: attached to a running Chrome, or one we launched.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Child;
 use std::rc::{Rc, Weak};
@@ -16,8 +16,31 @@ use crate::page::Page;
 
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// One download the browser told us about.
+#[derive(Clone)]
+pub struct DownloadRec {
+    pub guid: String,
+    pub url: String,
+    pub filename: String,
+    pub frame_id: String,
+    /// "inProgress" | "completed" | "canceled"
+    pub state: String,
+    pub seq: u64,
+}
+
+#[derive(Default)]
+pub struct Downloads {
+    /// Where finished files land (named by guid). Created on first use, removed on close.
+    pub dir: Option<PathBuf>,
+    /// Browser contexts we already enabled download events for.
+    enabled: HashSet<String>,
+    pub recs: Vec<DownloadRec>,
+    pub seq: u64,
+}
+
 pub struct Browser {
     pub conn: Conn,
+    pub downloads: Downloads,
     child: Option<Child>,
     temp_dir: Option<PathBuf>,
     pages: HashMap<String, Weak<Page>>,
@@ -31,6 +54,7 @@ impl Browser {
         let ws = chrome::resolve_endpoint(endpoint)?;
         Ok(Rc::new(RefCell::new(Browser {
             conn: Conn::connect(&ws)?,
+            downloads: Downloads::default(),
             child: None,
             temp_dir: None,
             pages: HashMap::new(),
@@ -52,6 +76,7 @@ impl Browser {
         };
         Ok(Rc::new(RefCell::new(Browser {
             conn,
+            downloads: Downloads::default(),
             child: Some(child),
             temp_dir: launched.temp_dir,
             pages: HashMap::new(),
@@ -89,6 +114,75 @@ impl Browser {
             let _ = c.wait();
         }
         chrome::cleanup(&self.temp_dir.take());
+        chrome::cleanup(&self.downloads.dir.take());
+    }
+
+    /// Fold browser-level events (downloads) into state.
+    pub fn process_events(&mut self) {
+        for ev in self.conn.drain("") {
+            let p = &ev.params;
+            match ev.method.as_str() {
+                "Browser.downloadWillBegin" => {
+                    self.downloads.seq += 1;
+                    let seq = self.downloads.seq;
+                    let text = |k: &str| p[k].as_str().unwrap_or_default().to_string();
+                    self.downloads.recs.push(DownloadRec {
+                        guid: text("guid"),
+                        url: text("url"),
+                        filename: text("suggestedFilename"),
+                        frame_id: text("frameId"),
+                        state: "inProgress".into(),
+                        seq,
+                    });
+                    if self.downloads.recs.len() > 200 {
+                        self.downloads.recs.remove(0);
+                    }
+                }
+                "Browser.downloadProgress" => {
+                    let guid = p["guid"].as_str().unwrap_or_default();
+                    let state = p["state"].as_str().unwrap_or_default();
+                    if let Some(r) = self.downloads.recs.iter_mut().find(|r| r.guid == guid) {
+                        if state != "inProgress" {
+                            r.state = state.to_string();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Make the browser keep downloads (named by guid) in our directory and
+    /// report them, for the given browser context (`""` = the default one).
+    pub fn enable_downloads(&mut self, context_id: &str) -> Result<()> {
+        if self.downloads.enabled.contains(context_id) {
+            return Ok(());
+        }
+        let dir = match &self.downloads.dir {
+            Some(d) => d.clone(),
+            None => {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let d = std::env::temp_dir().join(format!("rpa-dl-{}-{nanos}", std::process::id()));
+                std::fs::create_dir_all(&d)
+                    .map_err(|e| Error::other(format!("cannot create {}: {e}", d.display())))?;
+                self.downloads.dir = Some(d.clone());
+                d
+            }
+        };
+        let mut params = json!({
+            "behavior": "allowAndName",
+            "downloadPath": dir.display().to_string(),
+            "eventsEnabled": true,
+        });
+        if !context_id.is_empty() {
+            params["browserContextId"] = json!(context_id);
+        }
+        self.call("Browser.setDownloadBehavior", params)?;
+        self.downloads.enabled.insert(context_id.to_string());
+        Ok(())
     }
 
     pub fn version(&mut self) -> Result<String> {

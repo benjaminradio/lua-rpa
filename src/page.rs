@@ -199,6 +199,63 @@ impl Page {
         self.st.borrow_mut().timeout = Some(d);
     }
 
+    // ---- downloads ---------------------------------------------------------
+
+    pub fn browser(&self) -> Shared {
+        self.browser.clone()
+    }
+
+    /// Start recording downloads for this page's browser context; returns a
+    /// marker to pass to `await_download`.
+    pub fn download_mark(&self) -> Result<u64> {
+        let info = self.browser.borrow_mut().call(
+            "Target.getTargetInfo",
+            json!({ "targetId": self.target_id }),
+        )?;
+        let ctx = info["targetInfo"]["browserContextId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let mut b = self.browser.borrow_mut();
+        b.enable_downloads(&ctx)?;
+        b.process_events();
+        Ok(b.downloads.seq)
+    }
+
+    /// Wait for a download that began after `mark`. With `any_page` false it
+    /// must come from one of this page's frames.
+    pub fn await_download(
+        &self,
+        mark: u64,
+        timeout: Duration,
+        any_page: bool,
+    ) -> Result<crate::browser::DownloadRec> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.sync();
+            let found = {
+                let b = self.browser.borrow();
+                let st = self.st.borrow();
+                b.downloads
+                    .recs
+                    .iter()
+                    .find(|r| r.seq > mark && (any_page || st.frames.contains_key(&r.frame_id)))
+                    .cloned()
+            };
+            if let Some(r) = found {
+                return Ok(r);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Error::timeout(format!(
+                    "Timeout {}ms exceeded while waiting for a download to start",
+                    timeout.as_millis()
+                )));
+            }
+            self.pump(left.min(Duration::from_millis(20)))?;
+        }
+    }
+
     // ---- raw CDP (spyweb-style escape hatch) ---------------------------
 
     /// Send any CDP command on this page's session.
@@ -347,6 +404,7 @@ impl Page {
 
     /// Fold queued CDP events into page state.
     fn sync(&self) {
+        self.browser.borrow_mut().process_events();
         let mut attach: Vec<(String, String)> = Vec::new();
         let mut detach: Vec<String> = Vec::new();
         let mut sessions = vec![self.session.clone()];
@@ -859,19 +917,25 @@ impl Page {
         Ok(None)
     }
 
-    fn nav_marks(&self) -> (u64, u64) {
+    /// (navigations requested, navigations committed, downloads started)
+    fn nav_marks(&self) -> (u64, u64, u64) {
         self.sync();
         let st = self.st.borrow();
-        (st.nav_requested, st.nav_committed)
+        (
+            st.nav_requested,
+            st.nav_committed,
+            self.browser.borrow().downloads.seq,
+        )
     }
 
     /// If an action started a navigation, wait (briefly) for it to commit, as
     /// Playwright does for actions that trigger navigations.
-    fn settle_navigation(&self, since: (u64, u64), limit: Duration) -> Result<()> {
+    fn settle_navigation(&self, since: (u64, u64, u64), limit: Duration) -> Result<()> {
         let deadline = Instant::now() + limit.min(Duration::from_secs(5));
         loop {
-            let (req, com) = self.nav_marks();
-            if req <= since.0 || com > since.1 {
+            let (req, com, dl) = self.nav_marks();
+            // A requested navigation that became a download never commits.
+            if req <= since.0 || com > since.1 || dl > since.2 {
                 return Ok(());
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -896,12 +960,25 @@ impl Page {
                 )))
             }
         };
+        let dl_before = {
+            let mut b = self.browser.borrow_mut();
+            b.process_events();
+            b.downloads.seq
+        };
         let res = self.call_t(
             "Page.navigate",
             json!({ "url": url, "frameId": self.main_frame }),
             timeout,
         )?;
         if let Some(e) = res["errorText"].as_str() {
+            // A URL that answers with an attachment aborts the navigation and
+            // starts a download instead: not an error (see expect_download).
+            if e == "net::ERR_ABORTED" {
+                self.pump(Duration::from_millis(100))?;
+                if self.browser.borrow().downloads.seq > dl_before {
+                    return Ok(());
+                }
+            }
             return Err(Error::other(format!("navigation to {url} failed: {e}")));
         }
         let Some(loader) = res["loaderId"].as_str() else {

@@ -116,6 +116,39 @@ A frame locator is strict like a Playwright one: if its selector matches several
 actions fail until you narrow it with `:first()`, `:last()` or `:nth(i)`. The selector
 string form `iframe >> internal:control=enter-frame >> <selector>` works anywhere a selector does.
 
+## Downloads
+
+Playwright's `WaitForDownloadAsync(action)` becomes `page:expect_download(action)`. Lua calls
+block, so it can't start waiting in the background; instead the listener is armed, your
+function runs, and the download it started is returned.
+
+```lua
+-- C#: var download = await page.RunAndWaitForDownloadAsync(async () => await page.GetByText("Export").ClickAsync());
+--     await download.SaveAsAsync(Path.Combine(dir, download.SuggestedFilename));
+local dl = page:expect_download(function()
+  page:get_by_role("link", { name = "Export" }):click()
+end)
+print(dl.suggested_filename, dl.url)
+dl:save_as("/data/reports/" .. dl.suggested_filename)   -- waits until finished; creates folders
+```
+
+Or arm first and wait after: `local w = page:expect_download(); page:click("#go"); local dl = w:wait()`.
+`{ timeout = ms }` (default: the page timeout) works on `expect_download`, `wait`, and the Download methods.
+
+| Download | |
+|---|---|
+| `dl.url`, `dl.suggested_filename` | |
+| `dl:save_as(path)` | waits for completion, copies to `path` (parent folders are created), returns `path` |
+| `dl:path()` | temporary file, once finished; deleted when the browser closes, e.g. `xlsx.open(dl:path())` |
+| `dl:failure()` | `nil` if it completed, else `"canceled"` |
+| `dl:cancel()`, `dl:delete()` | |
+
+Clicking a download link does not wait for a navigation, and `page:go(url)` to a URL that
+answers with an attachment starts the download instead of raising. Only downloads started
+by this page's frames (iframes included) are matched; a download from a popup tab is not
+seen by the opener's `expect_download`. Calling it makes the browser keep downloads in a
+temporary directory (`allowAndName`), which also applies if you attached to your own Chrome.
+
 ## Gotchas
 
 * `goto` is reserved in Lua 5.2+: use `page:go(url)`.
@@ -133,6 +166,7 @@ RPA_NO_SANDBOX=1 lua5.4 tests/test.lua "./target/release/lib?.so"   # Playwright
 RPA_NO_SANDBOX=1 lua5.4 tests/cdp.lua  "./target/release/lib?.so"   # raw CDP + helpers
 RPA_NO_SANDBOX=1 lua5.4 tests/roles.lua  "./target/release/lib?.so"  # role engine
 RPA_NO_SANDBOX=1 lua5.4 tests/frames.lua "./target/release/lib?.so"  # iframes (needs python3 + curl)
+RPA_NO_SANDBOX=1 lua5.4 tests/downloads.lua "./target/release/lib?.so" # downloads (needs python3 + curl)
 ```
 
 Release binaries are built per Lua version for Linux x64 and Windows x64/x86 by
@@ -140,8 +174,8 @@ pushing a `v*` tag (same workflow as lua-xlsx).
 
 ## Roadmap
 
-Carried over from the webauto spike: `page:on(...)` events, frame-level `evaluate`,
-downloads/popups, real keyboard and `select_option`/`check`, network interception,
+Carried over from the webauto spike: `page:on(...)` events, popup handling (and downloads from popups), frame-level `evaluate`,
+real keyboard and `select_option`/`check`, network interception,
 trace mode. From spyweb: session-level calls, `Fetch.fulfillRequest` helpers. lua-xlsx stays a separate, independent module; lua-rpa shares its conventions
 (options tables, error style, release layout).
 

@@ -280,6 +280,139 @@ impl UserData for Locator {
     }
 }
 
+// ---- Downloads ------------------------------------------------------------------
+
+struct DownloadUd {
+    browser: browser::Shared,
+    rec: browser::DownloadRec,
+}
+
+impl DownloadUd {
+    /// Block until the browser has finished (or cancelled) the download.
+    fn finish(&self, timeout: Duration) -> std::result::Result<browser::DownloadRec, error::Error> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let rec = {
+                let mut b = self.browser.borrow_mut();
+                b.process_events();
+                b.downloads
+                    .recs
+                    .iter()
+                    .find(|r| r.guid == self.rec.guid)
+                    .cloned()
+            };
+            if let Some(r) = rec {
+                if r.state != "inProgress" {
+                    return Ok(r);
+                }
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(error::Error::timeout(format!(
+                    "Timeout {}ms exceeded while waiting for the download of {} to finish",
+                    timeout.as_millis(),
+                    self.rec.filename
+                )));
+            }
+            self.browser
+                .borrow_mut()
+                .conn
+                .pump(left.min(Duration::from_millis(20)))?;
+        }
+    }
+
+    /// Where the finished file sits (inside the browser's temporary download dir).
+    fn file(&self, timeout: Duration) -> Result<PathBuf> {
+        let r = self.finish(timeout)?;
+        if r.state != "completed" {
+            return Err(err(format!("download of {} was {}", r.filename, r.state)));
+        }
+        let dir = self.browser.borrow().downloads.dir.clone();
+        Ok(dir
+            .ok_or_else(|| err("download directory is gone"))?
+            .join(&r.guid))
+    }
+}
+
+impl UserData for DownloadUd {
+    fn add_fields<F: mlua::UserDataFields<Self>>(f: &mut F) {
+        f.add_field_method_get("url", |_, t| Ok(t.rec.url.clone()));
+        f.add_field_method_get("suggested_filename", |_, t| Ok(t.rec.filename.clone()));
+    }
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_meta_method("__tostring", |_, t, ()| {
+            Ok(format!("Download({})", t.rec.filename))
+        });
+        // dl:save_as("/permanent/place/report.xlsx"): waits for the download to
+        // finish, creates missing directories, copies the file, returns the path.
+        m.add_method("save_as", |_, t, (dest, o): (String, Option<Table>)| {
+            let src = t.file(timeout_ms(&o)?)?;
+            let dest_path = PathBuf::from(&dest);
+            if let Some(parent) = dest_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| err(format!("cannot create {}: {e}", parent.display())))?;
+            }
+            std::fs::copy(&src, &dest_path)
+                .map_err(|e| err(format!("cannot write {dest}: {e}")))?;
+            Ok(dest)
+        });
+        // Temporary path of the finished file (removed when the browser closes).
+        // Handy for reading it straight away, e.g. xlsx.open(dl:path()).
+        m.add_method("path", |_, t, o: Option<Table>| {
+            Ok(t.file(timeout_ms(&o)?)?.display().to_string())
+        });
+        // nil if it completed, otherwise the reason ("canceled").
+        m.add_method("failure", |_, t, o: Option<Table>| {
+            let r = t.finish(timeout_ms(&o)?)?;
+            Ok((r.state != "completed").then_some(r.state))
+        });
+        m.add_method("cancel", |_, t, ()| {
+            t.browser
+                .borrow_mut()
+                .call("Browser.cancelDownload", json!({ "guid": t.rec.guid }))
+                .map(|_| ())
+                .map_err(mlua::Error::from)
+        });
+        m.add_method("delete", |_, t, o: Option<Table>| {
+            let _ = t.finish(timeout_ms(&o)?);
+            let dir = t.browser.borrow().downloads.dir.clone();
+            if let Some(d) = dir {
+                let _ = std::fs::remove_file(d.join(&t.rec.guid));
+            }
+            Ok(())
+        });
+    }
+}
+
+/// `page:expect_download()` without an action: arm now, `:wait()` later.
+struct DownloadWaiter {
+    page: Rc<Page>,
+    mark: u64,
+    timeout: Duration,
+}
+
+impl UserData for DownloadWaiter {
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_method("wait", |_, t, o: Option<Table>| {
+            let timeout = match opt_f64(&o, "timeout")? {
+                Some(v) => ms(v),
+                None => t.timeout,
+            };
+            let rec = t.page.await_download(t.mark, timeout, false)?;
+            Ok(DownloadUd {
+                browser: t.page.browser(),
+                rec,
+            })
+        });
+    }
+}
+
+fn timeout_ms(o: &Option<Table>) -> Result<Duration> {
+    Ok(opt_f64(o, "timeout")?
+        .map(ms)
+        .unwrap_or(Duration::from_secs(30)))
+}
+
 // ---- FrameLocator -------------------------------------------------------------
 
 /// Points at an `<iframe>`; everything chained from it runs inside that frame.
@@ -443,6 +576,35 @@ impl UserData for PageUd {
                 to_lua(lua, &r)
             },
         );
+        // Downloads. Like Playwright's WaitForDownloadAsync(action): arms the
+        // listener, runs `action`, then returns the Download that it started.
+        //   local dl = page:expect_download(function() page:get_by_text("Export"):click() end)
+        //   dl:save_as("/data/reports/" .. dl.suggested_filename)
+        // Without an action it returns a waiter: arm now, `waiter:wait()` after.
+        m.add_method("expect_download", |_, t, (a, b): (Value, Option<Table>)| {
+            let (action, o) = match a {
+                Value::Function(f) => (Some(f), b),
+                Value::Table(tb) => (None, Some(tb)),
+                _ => (None, b),
+            };
+            let timeout = timeout_of(&t.0, &o)?;
+            let mark = t.0.download_mark()?;
+            match action {
+                Some(f) => {
+                    f.call::<()>(())?;
+                    let rec = t.0.await_download(mark, timeout, false)?;
+                    Ok(mlua::Either::Left(DownloadUd {
+                        browser: t.0.browser(),
+                        rec,
+                    }))
+                }
+                None => Ok(mlua::Either::Right(DownloadWaiter {
+                    page: t.0.clone(),
+                    mark,
+                    timeout,
+                })),
+            }
+        });
         // page:wait_event("Page.loadEventFired" [, timeout_ms] [, predicate])
         // or page:wait_event(name, { timeout_ms = , predicate = }).
         // Returns { method=, params= }; buffered (recent) events count.
