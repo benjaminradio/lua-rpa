@@ -123,9 +123,16 @@ pub fn pages(b: &Shared) -> Result<Vec<Rc<Page>>> {
 }
 
 pub fn new_page(b: &Shared) -> Result<Rc<Page>> {
-    let r = b
-        .borrow_mut()
-        .call("Target.createTarget", json!({ "url": "about:blank" }))?;
+    new_page_in(b, None)
+}
+
+/// A new tab, optionally inside an isolated browser context.
+pub fn new_page_in(b: &Shared, context_id: Option<&str>) -> Result<Rc<Page>> {
+    let mut params = json!({ "url": "about:blank" });
+    if let Some(c) = context_id {
+        params["browserContextId"] = json!(c);
+    }
+    let r = b.borrow_mut().call("Target.createTarget", params)?;
     let id = r["targetId"]
         .as_str()
         .ok_or_else(|| Error::other("Target.createTarget returned no targetId"))?

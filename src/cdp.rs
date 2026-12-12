@@ -15,10 +15,13 @@ use tungstenite::{Error as WsError, Message, WebSocket};
 
 use crate::error::{Error, Kind, Result};
 
+#[derive(Clone)]
 pub struct Event {
     pub method: String,
     pub params: Value,
 }
+
+const MAX_QUEUED_EVENTS: usize = 5000;
 
 pub struct Conn {
     ws: WebSocket<TcpStream>,
@@ -108,10 +111,12 @@ impl Conn {
                 json!({ "accept": accept }),
             );
         }
-        self.queues
-            .entry(session)
-            .or_default()
-            .push_back(Event { method, params });
+        let q = self.queues.entry(session).or_default();
+        // Bounded: a session nobody drains must not grow without limit.
+        if q.len() >= MAX_QUEUED_EVENTS {
+            q.pop_front();
+        }
+        q.push_back(Event { method, params });
     }
 
     fn dispatch(&mut self, msg: Value, awaiting: Option<u64>) -> Option<Result<Value>> {

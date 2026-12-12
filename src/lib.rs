@@ -15,6 +15,7 @@ use mlua::serde::SerializeOptions;
 use mlua::{Lua, LuaSerdeExt, Result, Table, UserData, UserDataMethods, Value};
 use serde_json::json;
 
+use browser::CALL_TIMEOUT;
 use page::{ClickOpts, Page};
 
 fn err<S: std::fmt::Display>(msg: S) -> mlua::Error {
@@ -108,6 +109,20 @@ fn click_opts(o: &Option<Table>, count: u32, hover: bool) -> Result<ClickOpts> {
         count,
         hover_only: hover,
     })
+}
+
+fn to_json(lua: &Lua, v: Value) -> Result<serde_json::Value> {
+    match v {
+        Value::Nil => Ok(json!({})),
+        other => lua.from_value(other),
+    }
+}
+
+fn now_ms() -> f64 {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
 }
 
 fn to_lua(lua: &Lua, v: &serde_json::Value) -> Result<Value> {
@@ -282,8 +297,14 @@ impl UserData for PageUd {
             t.0.set_default_timeout(ms(v));
             Ok(())
         });
-        m.add_method("screenshot", |lua, t, o: Option<Table>| {
-            let path = opt_str(&o, "path")?;
+        // page:screenshot{ path=, ... }  or, spyweb-style, page:screenshot(path [, opts]).
+        m.add_method("screenshot", |lua, t, (a, b): (Value, Option<Table>)| {
+            let (o, arg_path) = match a {
+                Value::String(p) => (b, Some(p.to_string_lossy().to_string())),
+                Value::Table(tb) => (Some(tb), None),
+                _ => (b, None),
+            };
+            let path = arg_path.or(opt_str(&o, "path")?);
             let format = opt_str(&o, "format")?
                 .or_else(|| {
                     path.as_deref()
@@ -292,7 +313,9 @@ impl UserData for PageUd {
                 })
                 .unwrap_or_else(|| "png".into());
             let quality = opt_f64(&o, "quality")?.map(|q| q as i64);
-            let full = opt_bool(&o, "full_page")?.unwrap_or(false);
+            let full = opt_bool(&o, "full_page")?
+                .or(opt_bool(&o, "fullPage")?)
+                .unwrap_or(false);
             let bytes =
                 t.0.screenshot(&format, quality, full, timeout_of(&t.0, &o)?)?;
             match path {
@@ -305,6 +328,86 @@ impl UserData for PageUd {
             }
         });
         m.add_method("close", |_, t, ()| t.0.close().map_err(Into::into));
+
+        // ---- raw CDP (spyweb-compatible) --------------------------------------
+        // page:call("Runtime.evaluate", { expression = "1+1" }) -> result table
+        m.add_method("call", |lua, t, (method, params): (String, Value)| {
+            let r = t.0.raw_call(&method, to_json(lua, params)?, CALL_TIMEOUT)?;
+            to_lua(lua, &r)
+        });
+        // Saves the base64 `data` field of the response to `path`; returns the rest.
+        m.add_method(
+            "call_save",
+            |lua, t, (method, params, path): (String, Value, String)| {
+                use base64::Engine;
+                let mut r = t.0.raw_call(&method, to_json(lua, params)?, CALL_TIMEOUT)?;
+                if let Some(data) = r["data"].as_str() {
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(data)
+                        .map_err(|e| err(format!("{method}: bad base64 data: {e}")))?;
+                    std::fs::write(&path, bytes)
+                        .map_err(|e| err(format!("cannot write {path}: {e}")))?;
+                    r.as_object_mut().map(|o| o.remove("data"));
+                }
+                to_lua(lua, &r)
+            },
+        );
+        // page:wait_event("Page.loadEventFired" [, timeout_ms] [, predicate])
+        // or page:wait_event(name, { timeout_ms = , predicate = }).
+        // Returns { method=, params= }; buffered (recent) events count.
+        m.add_method(
+            "wait_event",
+            |lua, t, (name, args): (String, mlua::MultiValue)| {
+                let mut timeout = ms(30_000.0);
+                let mut pred: Option<mlua::Function> = None;
+                for a in args {
+                    match a {
+                        Value::Integer(i) => timeout = ms(i as f64),
+                        Value::Number(n) => timeout = ms(n),
+                        Value::Function(f) => pred = Some(f),
+                        Value::Table(o) => {
+                            if let Some(v) = o
+                                .get::<Option<f64>>("timeout_ms")?
+                                .or(o.get::<Option<f64>>("timeout")?)
+                            {
+                                timeout = ms(v);
+                            }
+                            if let Some(f) = o.get::<Option<mlua::Function>>("predicate")? {
+                                pred = Some(f);
+                            }
+                        }
+                        Value::Nil => {}
+                        other => {
+                            return Err(err(format!(
+                                "wait_event: unexpected {} argument",
+                                other.type_name()
+                            )))
+                        }
+                    }
+                }
+                let ev = t.0.wait_event(&name, timeout, &mut |params| match &pred {
+                    Some(f) => to_lua(lua, params)
+                        .and_then(|p| f.call::<bool>(p))
+                        .map_err(|e| error::Error::other(e.to_string())),
+                    None => Ok(true),
+                })?;
+                let out = lua.create_table()?;
+                out.set("method", ev.method)?;
+                out.set("params", to_lua(lua, &ev.params)?)?;
+                Ok(out)
+            },
+        );
+        m.add_method("clear_events", |_, t, name: Option<String>| {
+            t.0.clear_events(name.as_deref());
+            Ok(())
+        });
+        // Cooperative sleep: CDP events keep being processed while waiting.
+        m.add_method("sleep", |_, t, v: f64| t.0.sleep(ms(v)).map_err(Into::into));
+        // Fall back to Lua-defined helpers (`rpa.Page`), so scripts can extend pages.
+        m.add_meta_method("__index", |lua, _, key: Value| {
+            let ext: Table = lua.named_registry_value("rpa.Page")?;
+            ext.get::<Value>(key)
+        });
 
         m.add_method("locator", |_, t, sel: String| Ok(t.loc(sel)));
         m.add_method("get_by_text", |_, t, (s, o): (String, Option<Table>)| {
@@ -352,6 +455,35 @@ impl UserData for PageUd {
     }
 }
 
+// ---- Browser context ----------------------------------------------------------
+
+struct ContextUd {
+    browser: browser::Shared,
+    id: String,
+}
+
+impl UserData for ContextUd {
+    fn add_fields<F: mlua::UserDataFields<Self>>(f: &mut F) {
+        f.add_field_method_get("id", |_, t| Ok(t.id.clone()));
+    }
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_method("new_page", |_, t, ()| {
+            Ok(PageUd(browser::new_page_in(&t.browser, Some(&t.id))?))
+        });
+        // Closes the context and every page in it.
+        m.add_method("close", |_, t, ()| {
+            t.browser
+                .borrow_mut()
+                .call(
+                    "Target.disposeBrowserContext",
+                    json!({ "browserContextId": t.id }),
+                )
+                .map(|_| ())
+                .map_err(mlua::Error::from)
+        });
+    }
+}
+
 // ---- Browser ---------------------------------------------------------------
 
 struct BrowserUd(browser::Shared);
@@ -375,6 +507,29 @@ impl UserData for BrowserUd {
                 pages.remove(0)
             }))
         });
+        // Browser-level raw CDP command.
+        m.add_method("call", |lua, t, (method, params): (String, Value)| {
+            let r = t.0.borrow_mut().call(&method, to_json(lua, params)?)?;
+            to_lua(lua, &r)
+        });
+        m.add_method("sleep", |_, t, v: f64| {
+            t.0.borrow_mut().conn.pump(ms(v)).map_err(mlua::Error::from)
+        });
+        // Isolated session (own cookies/storage), like an incognito window.
+        m.add_method("new_context", |_, t, ()| {
+            let r = t.0.borrow_mut().call(
+                "Target.createBrowserContext",
+                json!({ "disposeOnDetach": false }),
+            )?;
+            let id = r["browserContextId"]
+                .as_str()
+                .ok_or_else(|| err("createBrowserContext returned no id"))?
+                .to_string();
+            Ok(ContextUd {
+                browser: t.0.clone(),
+                id,
+            })
+        });
         m.add_method("version", |_, t, ()| {
             t.0.borrow_mut().version().map_err(mlua::Error::from)
         });
@@ -392,6 +547,28 @@ impl UserData for BrowserUd {
 fn rpa(lua: &Lua) -> Result<Table> {
     let m = lua.create_table()?;
     m.set("_VERSION", env!("CARGO_PKG_VERSION"))?;
+
+    // rpa.now() -> monotonic milliseconds (os.clock is CPU time: useless for waits).
+    m.set("now", lua.create_function(|_, ()| Ok(now_ms()))?)?;
+    // rpa.sleep(ms): plain sleep. Prefer page:sleep / browser:sleep while a page is live.
+    m.set(
+        "sleep",
+        lua.create_function(|_, v: f64| {
+            std::thread::sleep(ms(v));
+            Ok(())
+        })?,
+    )?;
+
+    // rpa.Page: methods written in Lua (embedded lua/page.lua). Add your own:
+    //   function rpa.Page:my_helper() ... end
+    let page_ext = lua.create_table()?;
+    lua.set_named_registry_value("rpa.Page", page_ext.clone())?;
+    m.set("Page", page_ext)?;
+    lua.globals().set("__rpa_module", m.clone())?;
+    lua.load(include_str!("../lua/page.lua"))
+        .set_name("=rpa/page.lua")
+        .exec()?;
+    lua.globals().set("__rpa_module", Value::Nil)?;
 
     // rpa.connect("http://127.0.0.1:9222") | "127.0.0.1:9222" | 9222 | "ws://..."
     m.set(

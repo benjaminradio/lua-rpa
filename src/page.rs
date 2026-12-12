@@ -9,13 +9,14 @@
 //! retry with backoff until the deadline.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use crate::browser::{Shared, CALL_TIMEOUT};
+use crate::cdp::Event;
 use crate::error::{Error, Kind, Result};
 
 const INJECTED: &str = include_str!("../assets/injected.js");
@@ -53,8 +54,14 @@ pub enum Step<T> {
     Retry(String),
 }
 
+/// Raw events kept for `wait_event`.
+const MAX_USER_EVENTS: usize = 1000;
+
 #[derive(Default)]
 struct State {
+    /// Recent raw CDP events (for `wait_event`), oldest first, with a sequence number.
+    events: VecDeque<(u64, Event)>,
+    event_seq: u64,
     /// Execution context of our isolated world in the main frame (injected script lives here).
     ctx: Option<i64>,
     /// Lifecycle events seen per loader id (main frame only).
@@ -146,6 +153,69 @@ impl Page {
         self.st.borrow_mut().timeout = Some(d);
     }
 
+    // ---- raw CDP (spyweb-style escape hatch) ---------------------------
+
+    /// Send any CDP command on this page's session.
+    pub fn raw_call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        self.call_t(method, params, timeout)
+    }
+
+    /// Cooperative sleep (events keep flowing).
+    pub fn sleep(&self, d: Duration) -> Result<()> {
+        self.pump(d)
+    }
+
+    pub fn clear_events(&self, name: Option<&str>) {
+        self.sync();
+        let mut st = self.st.borrow_mut();
+        match name {
+            Some(n) => st.events.retain(|(_, e)| e.method != n),
+            None => st.events.clear(),
+        }
+    }
+
+    /// Wait for the next buffered-or-future event called `name` for which
+    /// `accept(params)` holds. Only the returned event is consumed.
+    pub fn wait_event(
+        &self,
+        name: &str,
+        timeout: Duration,
+        accept: &mut dyn FnMut(&Value) -> Result<bool>,
+    ) -> Result<Event> {
+        let deadline = Instant::now() + timeout;
+        let mut seen = 0u64;
+        loop {
+            self.sync();
+            let cands: Vec<(u64, Event)> = self
+                .st
+                .borrow()
+                .events
+                .iter()
+                .filter(|(seq, e)| *seq > seen && e.method == name)
+                .cloned()
+                .collect();
+            if let Some((last, _)) = cands.last() {
+                seen = *last;
+            }
+            // Everything up to the newest event we have looked at is either
+            // rejected or taken; later events are examined on the next pass.
+            for (seq, ev) in cands {
+                if accept(&ev.params)? {
+                    self.st.borrow_mut().events.retain(|(s, _)| *s != seq);
+                    return Ok(ev);
+                }
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Error::timeout(format!(
+                    "Timeout {}ms exceeded waiting for event {name}",
+                    timeout.as_millis()
+                )));
+            }
+            self.pump(left.min(Duration::from_millis(20)))?;
+        }
+    }
+
     // ---- plumbing -------------------------------------------------------
 
     fn call_t(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
@@ -172,6 +242,12 @@ impl Page {
         let events = self.browser.borrow_mut().conn.drain(&self.session);
         let mut st = self.st.borrow_mut();
         for ev in events {
+            st.event_seq += 1;
+            let seq = st.event_seq;
+            if st.events.len() >= MAX_USER_EVENTS {
+                st.events.pop_front();
+            }
+            st.events.push_back((seq, ev.clone()));
             match ev.method.as_str() {
                 "Page.lifecycleEvent" if ev.params["frameId"] == self.main_frame.as_str() => {
                     let loader = ev.params["loaderId"]
@@ -466,16 +542,17 @@ impl Page {
     // ---- public actions --------------------------------------------------
 
     pub fn goto(&self, url: &str, wait_until: &str, timeout: Duration) -> Result<()> {
-        let want =
-            match wait_until {
-                "load" => "load",
-                "domcontentloaded" => "DOMContentLoaded",
-                "networkidle" => "networkIdle",
-                "commit" => "",
-                other => return Err(Error::other(format!(
+        let want = match wait_until {
+            "load" => "load",
+            "domcontentloaded" => "DOMContentLoaded",
+            "networkidle" => "networkIdle",
+            "commit" => "",
+            other => {
+                return Err(Error::other(format!(
                     "unknown wait_until '{other}' (load, domcontentloaded, networkidle, commit)"
-                ))),
-            };
+                )))
+            }
+        };
         let res = self.call_t(
             "Page.navigate",
             json!({ "url": url, "frameId": self.main_frame }),
@@ -663,7 +740,13 @@ impl Page {
         let Some(obj) = self.resolve(selector, true)? else {
             return Ok(false);
         };
-        let r = self.call_on(&obj, "function() { return globalThis.__rpa.elementState(this, 'visible', true).matches; }", &[], false, CALL_TIMEOUT);
+        let r = self.call_on(
+            &obj,
+            "function() { return globalThis.__rpa.elementState(this, 'visible', true).matches; }",
+            &[],
+            false,
+            CALL_TIMEOUT,
+        );
         self.release(&obj);
         Ok(r? == true)
     }

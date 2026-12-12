@@ -62,7 +62,7 @@ jobs:
       - name: Package
         shell: bash
         run: |
-          name="lua-ruby-lua${{ matrix.lua }}-${OS_NAME}-${ARCH}"
+          name="lua-rpa-lua${{ matrix.lua }}-${OS_NAME}-${ARCH}"
           mkdir -p "dist/$name"
           cp "target/${{ matrix.triple }}/release/${{ matrix.lib }}" "dist/$name/rpa.${{ matrix.ext }}"
           cp -r README.md LICENSE third_party "dist/$name/"
@@ -82,12 +82,14 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y lua${{ matrix.lua }}
           google-chrome --version
-          RPA_NO_SANDBOX=1 lua${{ matrix.lua }} tests/test.lua \
-            "target/${{ matrix.triple }}/release/lib?.so"
+          for t in test cdp; do
+            RPA_NO_SANDBOX=1 lua${{ matrix.lua }} tests/$t.lua \
+              "target/${{ matrix.triple }}/release/lib?.so"
+          done
 
       - uses: actions/upload-artifact@v4
         with:
-          name: lua-ruby-lua${{ matrix.lua }}-${{ matrix.os_name }}-${{ matrix.arch }}
+          name: lua-rpa-lua${{ matrix.lua }}-${{ matrix.os_name }}-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
 

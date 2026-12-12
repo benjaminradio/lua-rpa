@@ -35,13 +35,17 @@ jobs:
       - name: Build
         run: cargo build --release --no-default-features --features ${{ matrix.feature }}
       - name: Test (launch Chrome)
-        run: ${{ matrix.pkg }} tests/test.lua "./target/release/lib?.so"
+        run: |
+          ${{ matrix.pkg }} tests/test.lua "./target/release/lib?.so"
+          ${{ matrix.pkg }} tests/cdp.lua "./target/release/lib?.so"
       - name: Test (attach to a running Chrome)
         run: |
           google-chrome --headless=new --no-sandbox --remote-debugging-port=9222 \
             --user-data-dir="$RUNNER_TEMP/attach-profile" about:blank &
           for i in $(seq 1 50); do curl -sf localhost:9222/json/version >/dev/null && break; sleep 0.2; done
-          RPA_ENDPOINT=http://127.0.0.1:9222 ${{ matrix.pkg }} tests/test.lua "./target/release/lib?.so"
+          export RPA_ENDPOINT=http://127.0.0.1:9222
+          ${{ matrix.pkg }} tests/test.lua "./target/release/lib?.so"
+          ${{ matrix.pkg }} tests/cdp.lua "./target/release/lib?.so"
 
   clippy:
     runs-on: ubuntu-22.04
