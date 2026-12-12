@@ -116,6 +116,33 @@ A frame locator is strict like a Playwright one: if its selector matches several
 actions fail until you narrow it with `:first()`, `:last()` or `:nth(i)`. The selector
 string form `iframe >> internal:control=enter-frame >> <selector>` works anywhere a selector does.
 
+## Load state and popups
+
+```lua
+page:wait_for_load_state()                  -- "load" (default) | "domcontentloaded" | "networkidle"
+page:wait_for_load_state("networkidle", { timeout = 60000 })
+```
+
+It waits for the page's *current* document and returns immediately if it already got that far
+(a `click` that navigates the tab waits for the new document to commit first).
+
+Playwright's `page.Popup += handler` becomes `expect_popup(action)`: Lua calls block, so a handler
+cannot run in the background. Your function runs, and the popup it opened comes back as a normal page:
+
+```lua
+-- C#: page.Popup += async (_, popup) => { await popup.WaitForLoadStateAsync(); page2 = popup; };
+local page2 = page:expect_popup(function() page:get_by_role("link", { name = "Open report" }):click() end)
+page2:wait_for_load_state()
+page2:frame_locator('iframe[name="filter"]'):get_by_role("button", { name = "Clear" }):click()
+page2:close()
+```
+
+Works for `window.open`, `target=_blank` links and `rel=noopener`. Or arm first and wait after:
+`local w = page:expect_popup(); page:click("#open"); local page2 = w:wait()`. A popup opened with a URL
+is returned once that URL has committed; `window.open("")` returns the blank page at once.
+`{ timeout = ms }` works on both. A popup is a full page, so `page2:expect_download(...)` captures
+downloads started in it.
+
 ## Downloads
 
 Playwright's `WaitForDownloadAsync(action)` becomes `page:expect_download(action)`. Lua calls
@@ -145,8 +172,8 @@ Or arm first and wait after: `local w = page:expect_download(); page:click("#go"
 
 Clicking a download link does not wait for a navigation, and `page:go(url)` to a URL that
 answers with an attachment starts the download instead of raising. Only downloads started
-by this page's frames (iframes included) are matched; a download from a popup tab is not
-seen by the opener's `expect_download`. Calling it makes the browser keep downloads in a
+by this page's frames (iframes included) are matched; call `expect_download` on the popup
+for downloads that start in a popup. Calling it makes the browser keep downloads in a
 temporary directory (`allowAndName`), which also applies if you attached to your own Chrome.
 
 ## Gotchas
@@ -169,6 +196,7 @@ RPA_NO_SANDBOX=1 lua5.4 tests/cdp.lua  "./target/release/lib?.so"   # raw CDP + 
 RPA_NO_SANDBOX=1 lua5.4 tests/roles.lua  "./target/release/lib?.so"  # role engine
 RPA_NO_SANDBOX=1 lua5.4 tests/frames.lua "./target/release/lib?.so"  # iframes (needs python3 + curl)
 RPA_NO_SANDBOX=1 lua5.4 tests/downloads.lua "./target/release/lib?.so" # downloads (needs python3 + curl)
+RPA_NO_SANDBOX=1 lua5.4 tests/popups.lua "./target/release/lib?.so"    # popups + load state (needs python3 + curl)
 ```
 
 Release binaries are built per Lua version for Linux x64 and Windows x64/x86 by
@@ -176,7 +204,7 @@ pushing a `v*` tag (same workflow as lua-xlsx).
 
 ## Roadmap (summary; details in ROADMAP.md)
 
-Carried over from the webauto spike: `page:on(...)` events, popup handling (and downloads from popups), frame-level `evaluate`,
+Carried over from the webauto spike: `page:on(...)` events, `reload`/`go_back`/`go_forward`, frame-level `evaluate`,
 real keyboard and `select_option`/`check`, network interception,
 trace mode. From spyweb: session-level calls, `Fetch.fulfillRequest` helpers. lua-xlsx stays a separate, independent module; lua-rpa shares its conventions
 (options tables, error style, release layout).

@@ -105,6 +105,8 @@ struct State {
     child_sessions: HashMap<String, String>, // session id -> root frame id
     /// Lifecycle events seen per loader id (main frame only).
     lifecycle: HashMap<String, HashSet<String>>,
+    /// Loader id of the main frame's current document (its lifecycle events say how far it got).
+    cur_loader: Option<String>,
     timeout: Option<Duration>,
     /// Navigations requested by the page (e.g. a clicked link) / committed so far.
     nav_requested: u64,
@@ -197,6 +199,118 @@ impl Page {
     }
     pub fn set_default_timeout(&self, d: Duration) {
         self.st.borrow_mut().timeout = Some(d);
+    }
+
+    // ---- load state --------------------------------------------------------
+
+    /// Wait until the main frame's current document reached `state`
+    /// ("load", "domcontentloaded" or "networkidle"); returns at once if it already has.
+    pub fn wait_load_state(&self, state: &str, timeout: Duration) -> Result<()> {
+        let want = match state {
+            "load" => "load",
+            "domcontentloaded" => "DOMContentLoaded",
+            "networkidle" => "networkIdle",
+            other => {
+                return Err(Error::other(format!(
+                    "unknown load state '{other}' (load, domcontentloaded, networkidle)"
+                )))
+            }
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.sync();
+            let (reached, known) = {
+                let st = self.st.borrow();
+                match st.cur_loader.as_ref().and_then(|l| st.lifecycle.get(l)) {
+                    Some(ev) => (ev.contains(want), true),
+                    None => (false, false),
+                }
+            };
+            if reached {
+                return Ok(());
+            }
+            // No lifecycle record for this document (e.g. we attached after it
+            // finished): fall back to what the page itself says.
+            if !known && want != "networkIdle" {
+                let rs = self.evaluate_raw(
+                    None,
+                    "document.readyState",
+                    true,
+                    false,
+                    Duration::from_secs(2),
+                );
+                if let Ok(r) = rs {
+                    let rs = r["value"].as_str().unwrap_or_default();
+                    if rs == "complete" || (want == "DOMContentLoaded" && rs == "interactive") {
+                        return Ok(());
+                    }
+                }
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Error::timeout(format!(
+                    "Timeout {}ms exceeded while waiting for load state \"{state}\"",
+                    timeout.as_millis()
+                )));
+            }
+            self.pump(left.min(Duration::from_millis(20)))?;
+        }
+    }
+
+    // ---- popups ------------------------------------------------------------
+
+    /// Start watching for new tabs; returns a marker for `await_popup`.
+    pub fn popup_mark(&self) -> Result<u64> {
+        let mut b = self.browser.borrow_mut();
+        b.enable_target_events()?;
+        b.process_events();
+        Ok(b.targets.seq)
+    }
+
+    /// Wait for a tab opened by this page after `mark`, attach to it, and wait
+    /// for its first real navigation to commit (a popup starts as about:blank).
+    pub fn await_popup(&self, mark: u64, timeout: Duration) -> Result<Rc<Page>> {
+        let deadline = Instant::now() + timeout;
+        let rec = loop {
+            self.sync();
+            let found = self
+                .browser
+                .borrow()
+                .targets
+                .created
+                .iter()
+                .find(|t| t.seq > mark && t.opener_id == self.target_id)
+                .cloned();
+            if let Some(t) = found {
+                break t;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Error::timeout(format!(
+                    "Timeout {}ms exceeded while waiting for a popup",
+                    timeout.as_millis()
+                )));
+            }
+            self.pump(left.min(Duration::from_millis(20)))?;
+        };
+        let popup = crate::browser::page_for_target(&self.browser, &rec.target_id)?;
+        let blank = |u: &str| u.is_empty() || u == "about:blank";
+        if !blank(&rec.url) {
+            // Opened with a URL: its document starts as the initial about:blank.
+            loop {
+                let url = popup
+                    .call("Page.getFrameTree", json!({}))
+                    .ok()
+                    .and_then(|t| t["frameTree"]["frame"]["url"].as_str().map(String::from))
+                    .unwrap_or_default();
+                if !blank(&url) || Instant::now() >= deadline {
+                    break;
+                }
+                popup.pump(Duration::from_millis(20))?;
+            }
+        }
+        popup.sync();
+        Ok(popup)
     }
 
     // ---- downloads ---------------------------------------------------------
@@ -427,6 +541,9 @@ impl Page {
                     "Page.lifecycleEvent" if pr["frameId"] == self.main_frame.as_str() => {
                         let loader = pr["loaderId"].as_str().unwrap_or_default().to_string();
                         let name = pr["name"].as_str().unwrap_or_default().to_string();
+                        if name == "init" || st.cur_loader.is_none() {
+                            st.cur_loader = Some(loader.clone());
+                        }
                         st.lifecycle.entry(loader).or_default().insert(name);
                     }
                     "Runtime.executionContextDestroyed" => {
@@ -475,6 +592,9 @@ impl Page {
                             }
                             if id == self.main_frame {
                                 st.nav_committed += 1;
+                                if let Some(l) = pr["frame"]["loaderId"].as_str() {
+                                    st.cur_loader = Some(l.to_string());
+                                }
                             }
                         }
                     }
@@ -510,7 +630,13 @@ impl Page {
                 }
             }
             if st.lifecycle.len() > 64 {
-                st.lifecycle.clear(); // old loaders are irrelevant; keep memory bounded
+                // old loaders are irrelevant; keep memory bounded (but not the current one)
+                let keep = st.cur_loader.clone();
+                let kept = keep.and_then(|k| st.lifecycle.get(&k).cloned().map(|v| (k, v)));
+                st.lifecycle.clear();
+                if let Some((k, v)) = kept {
+                    st.lifecycle.insert(k, v);
+                }
             }
         }
         // Calls below may queue more events; the next sync picks them up.
@@ -984,6 +1110,8 @@ impl Page {
         let Some(loader) = res["loaderId"].as_str() else {
             return Ok(()); // same-document navigation: nothing to wait for
         };
+        // From now on "the current document" is the one being loaded.
+        self.st.borrow_mut().cur_loader = Some(loader.to_string());
         if want.is_empty() {
             return Ok(());
         }

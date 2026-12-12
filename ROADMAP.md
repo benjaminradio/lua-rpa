@@ -2,7 +2,7 @@
 
 ## What is verified
 
-Tested in CI-style runs on **Linux x64, Chrome 158, Lua 5.4** (launch mode). 161 assertions:
+Tested in CI-style runs on **Linux x64, Chrome 158, Lua 5.4** (launch mode). 176 assertions:
 
 | Suite | Covers |
 |---|---|
@@ -11,6 +11,7 @@ Tested in CI-style runs on **Linux x64, Chrome 158, Lua 5.4** (launch mode). 161
 | `tests/roles.lua` (18) | `get_by_role` options, `role=` selectors |
 | `tests/frames.lua` (41) | iframes: same-process and cross-site (OOPIF), nested, navigating, late |
 | `tests/downloads.lua` (19) | `expect_download`, `save_as`, slow/iframe/navigation/blob downloads |
+| `tests/popups.lua` (15) | `expect_popup` (window.open, `_blank`, noopener, waiter form), `wait_for_load_state`, downloads in a popup |
 
 ## Not verified yet (please watch for these in live use)
 
@@ -34,8 +35,8 @@ Tested in CI-style runs on **Linux x64, Chrome 158, Lua 5.4** (launch mode). 161
    optional screenshot-on-failure. This is the first thing to add for diagnosing live failures.
 2. **Dialogs.** `alert/confirm/prompt` are auto-dismissed (`beforeunload` accepted). Needs
    `page:on_dialog(fn)` / `expect_dialog` to accept, dismiss, or answer a prompt.
-3. **Navigation and load waiting.** `reload`, `go_back`, `go_forward`, `wait_for_load_state`,
-   `wait_for_url` as a native auto-waiting call, `expect_navigation`.
+3. **Navigation.** `reload`, `go_back`, `go_forward`, `wait_for_url` as a native auto-waiting
+   call, `expect_navigation`. (`wait_for_load_state` is done.)
 4. **Input.** `select_option`, `check`/`uncheck`, `set_input_files` (uploads), full keyboard
    (modifiers, `Control+A`, F-keys, `type` with delay), `drag_and_drop`, mouse wheel.
 5. **Session reuse.** Save/load storage state (cookies + localStorage) so a login can be
@@ -43,8 +44,9 @@ Tested in CI-style runs on **Linux x64, Chrome 158, Lua 5.4** (launch mode). 161
 6. **Locator completeness.** `locator:evaluate(js)`, `locator:all()`, `filter{has_text, has}`,
    `and`/`or`, `text_content`-style reads for lists, `page:frame(name|url)` and frame-level
    `evaluate`, `scroll_into_view`, `bounding_box`, `element screenshots`.
-7. **Popups / new tabs.** `expect_popup`, `context:on("page")`, and downloads started from
-   a popup (currently only the opener's own frames are matched).
+7. **Tabs beyond popups.** `context:on("page")`-style discovery of tabs opened by something other
+   than this page, `page:opener()`, bringing a tab to the front. (`expect_popup` is done; there are
+   no callback handlers like C#'s `page.Popup +=` because calls are blocking.)
 8. **Event subscription.** `page:on("request"|"response"|"console"|"pageerror"|"download")`,
    and native `wait_for_response` / `wait_for_request` with URL/predicate matchers.
 

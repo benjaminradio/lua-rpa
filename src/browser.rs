@@ -38,9 +38,26 @@ pub struct Downloads {
     pub seq: u64,
 }
 
+/// A page target the browser announced (for popups: `opener_id` is the page that opened it).
+#[derive(Clone)]
+pub struct TargetRec {
+    pub seq: u64,
+    pub target_id: String,
+    pub opener_id: String,
+    pub url: String,
+}
+
+#[derive(Default)]
+pub struct Targets {
+    discovering: bool,
+    pub created: Vec<TargetRec>,
+    pub seq: u64,
+}
+
 pub struct Browser {
     pub conn: Conn,
     pub downloads: Downloads,
+    pub targets: Targets,
     child: Option<Child>,
     temp_dir: Option<PathBuf>,
     pages: HashMap<String, Weak<Page>>,
@@ -55,6 +72,7 @@ impl Browser {
         Ok(Rc::new(RefCell::new(Browser {
             conn: Conn::connect(&ws)?,
             downloads: Downloads::default(),
+            targets: Targets::default(),
             child: None,
             temp_dir: None,
             pages: HashMap::new(),
@@ -77,6 +95,7 @@ impl Browser {
         Ok(Rc::new(RefCell::new(Browser {
             conn,
             downloads: Downloads::default(),
+            targets: Targets::default(),
             child: Some(child),
             temp_dir: launched.temp_dir,
             pages: HashMap::new(),
@@ -138,6 +157,20 @@ impl Browser {
                         self.downloads.recs.remove(0);
                     }
                 }
+                "Target.targetCreated" if p["targetInfo"]["type"] == "page" => {
+                    let t = &p["targetInfo"];
+                    let text = |k: &str| t[k].as_str().unwrap_or_default().to_string();
+                    self.targets.seq += 1;
+                    self.targets.created.push(TargetRec {
+                        seq: self.targets.seq,
+                        target_id: text("targetId"),
+                        opener_id: text("openerId"),
+                        url: text("url"),
+                    });
+                    if self.targets.created.len() > 200 {
+                        self.targets.created.remove(0);
+                    }
+                }
                 "Browser.downloadProgress" => {
                     let guid = p["guid"].as_str().unwrap_or_default();
                     let state = p["state"].as_str().unwrap_or_default();
@@ -150,6 +183,15 @@ impl Browser {
                 _ => {}
             }
         }
+    }
+
+    /// Start receiving `Target.targetCreated` (popups, new tabs).
+    pub fn enable_target_events(&mut self) -> Result<()> {
+        if !self.targets.discovering {
+            self.call("Target.setDiscoverTargets", json!({ "discover": true }))?;
+            self.targets.discovering = true;
+        }
+        Ok(())
     }
 
     /// Make the browser keep downloads (named by guid) in our directory and
@@ -234,7 +276,7 @@ pub fn new_page_in(b: &Shared, context_id: Option<&str>) -> Result<Rc<Page>> {
     page_for_target(b, &id)
 }
 
-fn page_for_target(b: &Shared, target_id: &str) -> Result<Rc<Page>> {
+pub fn page_for_target(b: &Shared, target_id: &str) -> Result<Rc<Page>> {
     if let Some(p) = b.borrow().pages.get(target_id).and_then(Weak::upgrade) {
         return Ok(p);
     }

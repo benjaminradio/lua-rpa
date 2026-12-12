@@ -280,6 +280,25 @@ impl UserData for Locator {
     }
 }
 
+/// `page:expect_popup()` without an action: arm now, `:wait()` later.
+struct PopupWaiter {
+    page: Rc<Page>,
+    mark: u64,
+    timeout: Duration,
+}
+
+impl UserData for PopupWaiter {
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_method("wait", |_, t, o: Option<Table>| {
+            let timeout = match opt_f64(&o, "timeout")? {
+                Some(v) => ms(v),
+                None => t.timeout,
+            };
+            Ok(PageUd(t.page.await_popup(t.mark, timeout)?))
+        });
+    }
+}
+
 // ---- Downloads ------------------------------------------------------------------
 
 struct DownloadUd {
@@ -576,6 +595,44 @@ impl UserData for PageUd {
                 to_lua(lua, &r)
             },
         );
+        // page:wait_for_load_state(["load" | "domcontentloaded" | "networkidle"] [, { timeout = ms }])
+        // Returns at once if the current document already got that far.
+        m.add_method(
+            "wait_for_load_state",
+            |_, t, (a, b): (Value, Option<Table>)| {
+                let (state, o) = match a {
+                    Value::String(s) => (s.to_string_lossy().to_string(), b),
+                    Value::Table(tb) => ("load".to_string(), Some(tb)),
+                    _ => ("load".to_string(), b),
+                };
+                t.0.wait_load_state(&state, timeout_of(&t.0, &o)?)
+                    .map_err(Into::into)
+            },
+        );
+        // Popups (window.open, target=_blank links). Playwright's page.Popup event:
+        //   local popup = page:expect_popup(function() page:click("#open") end)
+        //   popup:wait_for_load_state()
+        // Without an action it returns a waiter: arm now, `waiter:wait()` after.
+        m.add_method("expect_popup", |_, t, (a, b): (Value, Option<Table>)| {
+            let (action, o) = match a {
+                Value::Function(f) => (Some(f), b),
+                Value::Table(tb) => (None, Some(tb)),
+                _ => (None, b),
+            };
+            let timeout = timeout_of(&t.0, &o)?;
+            let mark = t.0.popup_mark()?;
+            match action {
+                Some(f) => {
+                    f.call::<()>(())?;
+                    Ok(mlua::Either::Left(PageUd(t.0.await_popup(mark, timeout)?)))
+                }
+                None => Ok(mlua::Either::Right(PopupWaiter {
+                    page: t.0.clone(),
+                    mark,
+                    timeout,
+                })),
+            }
+        });
         // Downloads. Like Playwright's WaitForDownloadAsync(action): arms the
         // listener, runs `action`, then returns the Download that it started.
         //   local dl = page:expect_download(function() page:get_by_text("Export"):click() end)
