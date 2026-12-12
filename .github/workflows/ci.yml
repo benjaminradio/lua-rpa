@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  # Chrome's sandbox needs user namespaces, which hosted runners restrict.
+  RPA_NO_SANDBOX: "1"
+
+jobs:
+  test:
+    name: Test (Lua ${{ matrix.lua }})
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { lua: "5.4", feature: lua54, pkg: lua5.4 }
+          - { lua: "5.3", feature: lua53, pkg: lua5.3 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.feature }}
+      - name: Install Lua
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.pkg }}
+      # Google Chrome ships on the ubuntu-22.04 runner image.
+      - name: Chrome version
+        run: google-chrome --version
+      - name: Build
+        run: cargo build --release --no-default-features --features ${{ matrix.feature }}
+      - name: Test (launch Chrome)
+        run: ${{ matrix.pkg }} tests/test.lua "./target/release/lib?.so"
+      - name: Test (attach to a running Chrome)
+        run: |
+          google-chrome --headless=new --no-sandbox --remote-debugging-port=9222 \
+            --user-data-dir="$RUNNER_TEMP/attach-profile" about:blank &
+          for i in $(seq 1 50); do curl -sf localhost:9222/json/version >/dev/null && break; sleep 0.2; done
+          RPA_ENDPOINT=http://127.0.0.1:9222 ${{ matrix.pkg }} tests/test.lua "./target/release/lib?.so"
+
+  clippy:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --release -- -D warnings
+
+  windows-check:
+    name: Build (Windows, Lua 5.4)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release

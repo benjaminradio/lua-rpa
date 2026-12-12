@@ -1,0 +1,445 @@
+//! `require "rpa"` -- Playwright-style browser automation over the
+//! Chrome DevTools Protocol, for Lua.
+
+mod browser;
+mod cdp;
+mod chrome;
+mod error;
+mod page;
+
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
+
+use mlua::serde::SerializeOptions;
+use mlua::{Lua, LuaSerdeExt, Result, Table, UserData, UserDataMethods, Value};
+use serde_json::json;
+
+use page::{ClickOpts, Page};
+
+fn err<S: std::fmt::Display>(msg: S) -> mlua::Error {
+    mlua::Error::runtime(msg)
+}
+
+// ---- option helpers -----------------------------------------------------
+
+fn opt_f64(o: &Option<Table>, key: &str) -> Result<Option<f64>> {
+    match o {
+        Some(t) => t.get::<Option<f64>>(key),
+        None => Ok(None),
+    }
+}
+fn opt_str(o: &Option<Table>, key: &str) -> Result<Option<String>> {
+    match o {
+        Some(t) => t.get::<Option<String>>(key),
+        None => Ok(None),
+    }
+}
+fn opt_bool(o: &Option<Table>, key: &str) -> Result<Option<bool>> {
+    match o {
+        Some(t) => t.get::<Option<bool>>(key),
+        None => Ok(None),
+    }
+}
+/// `timeout` is in milliseconds, as in Playwright; 0 means "no timeout".
+fn ms(v: f64) -> Duration {
+    if v <= 0.0 {
+        Duration::from_secs(24 * 3600)
+    } else {
+        Duration::from_millis(v as u64)
+    }
+}
+fn timeout_of(p: &Page, o: &Option<Table>) -> Result<Duration> {
+    Ok(opt_f64(o, "timeout")?
+        .map(ms)
+        .unwrap_or_else(|| p.default_timeout()))
+}
+
+// ---- selector builders (Playwright's internal engines) ---------------------
+
+fn quoted(v: &str, exact: bool) -> String {
+    format!(
+        "{}{}",
+        serde_json::to_string(v).unwrap_or_default(),
+        if exact { "s" } else { "i" }
+    )
+}
+fn attr_quoted(v: &str, exact: bool) -> String {
+    format!(
+        "\"{}\"{}",
+        v.replace('\\', "\\\\").replace('"', "\\\""),
+        if exact { "s" } else { "i" }
+    )
+}
+fn by_text(text: &str, o: &Option<Table>) -> Result<String> {
+    Ok(format!(
+        "internal:text={}",
+        quoted(text, opt_bool(o, "exact")?.unwrap_or(false))
+    ))
+}
+fn by_label(text: &str, o: &Option<Table>) -> Result<String> {
+    Ok(format!(
+        "internal:label={}",
+        quoted(text, opt_bool(o, "exact")?.unwrap_or(false))
+    ))
+}
+fn by_role(role: &str, o: &Option<Table>) -> Result<String> {
+    let exact = opt_bool(o, "exact")?.unwrap_or(false);
+    Ok(match opt_str(o, "name")? {
+        Some(n) => format!("internal:role={role}[name={}]", attr_quoted(&n, exact)),
+        None => format!("internal:role={role}"),
+    })
+}
+fn by_placeholder(text: &str, o: &Option<Table>) -> Result<String> {
+    Ok(format!(
+        "internal:attr=[placeholder={}]",
+        attr_quoted(text, opt_bool(o, "exact")?.unwrap_or(false))
+    ))
+}
+fn by_test_id(id: &str) -> String {
+    format!("internal:testid=[data-testid={}]", attr_quoted(id, true))
+}
+
+// ---- actions shared by Page (selector argument) and Locator --------------------
+
+fn click_opts(o: &Option<Table>, count: u32, hover: bool) -> Result<ClickOpts> {
+    Ok(ClickOpts {
+        button: opt_str(o, "button")?.unwrap_or_else(|| "left".into()),
+        count,
+        hover_only: hover,
+    })
+}
+
+fn to_lua(lua: &Lua, v: &serde_json::Value) -> Result<Value> {
+    lua.to_value_with(
+        v,
+        SerializeOptions::new()
+            .serialize_none_to_null(false)
+            .serialize_unit_to_null(false),
+    )
+}
+
+fn do_read(
+    lua: &Lua,
+    p: &Page,
+    sel: &str,
+    decl: &str,
+    args: &[serde_json::Value],
+    o: &Option<Table>,
+) -> Result<Value> {
+    let v = p.read(sel, decl, args, timeout_of(p, o)?)?;
+    to_lua(lua, &v)
+}
+
+const INNER_TEXT: &str = "function() { return this.innerText; }";
+const TEXT_CONTENT: &str = "function() { return this.textContent; }";
+const INNER_HTML: &str = "function() { return this.innerHTML; }";
+const GET_ATTR: &str = "function(n) { return this.getAttribute(n); }";
+const INPUT_VALUE: &str = "function() { const e = globalThis.__rpa.retarget(this, 'follow-label'); if (!e || !['INPUT','TEXTAREA','SELECT'].includes(e.nodeName)) throw new Error('Node is not an <input>, <textarea> or <select> element'); return e.value; }";
+
+// ---- Locator --------------------------------------------------------------
+
+#[derive(Clone)]
+struct Locator {
+    page: Rc<Page>,
+    sel: String,
+}
+
+impl Locator {
+    fn child(&self, sub: String) -> Locator {
+        Locator {
+            page: self.page.clone(),
+            sel: format!("{} >> {}", self.sel, sub),
+        }
+    }
+}
+
+impl UserData for Locator {
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_method("selector", |_, t, ()| Ok(t.sel.clone()));
+        m.add_meta_method("__tostring", |_, t, ()| Ok(format!("Locator({})", t.sel)));
+
+        m.add_method("locator", |_, t, sub: String| Ok(t.child(sub)));
+        m.add_method("first", |_, t, ()| Ok(t.child("nth=0".into())));
+        m.add_method("last", |_, t, ()| Ok(t.child("nth=-1".into())));
+        // nth(i) is 0-based, like Playwright.
+        m.add_method("nth", |_, t, i: i64| Ok(t.child(format!("nth={i}"))));
+        m.add_method("get_by_text", |_, t, (s, o): (String, Option<Table>)| {
+            Ok(t.child(by_text(&s, &o)?))
+        });
+        m.add_method("get_by_label", |_, t, (s, o): (String, Option<Table>)| {
+            Ok(t.child(by_label(&s, &o)?))
+        });
+        m.add_method("get_by_role", |_, t, (s, o): (String, Option<Table>)| {
+            Ok(t.child(by_role(&s, &o)?))
+        });
+        m.add_method(
+            "get_by_placeholder",
+            |_, t, (s, o): (String, Option<Table>)| Ok(t.child(by_placeholder(&s, &o)?)),
+        );
+        m.add_method("get_by_test_id", |_, t, s: String| {
+            Ok(t.child(by_test_id(&s)))
+        });
+
+        m.add_method("click", |_, t, o: Option<Table>| {
+            t.page
+                .click(&t.sel, timeout_of(&t.page, &o)?, &click_opts(&o, 1, false)?)
+                .map_err(Into::into)
+        });
+        m.add_method("dblclick", |_, t, o: Option<Table>| {
+            t.page
+                .click(&t.sel, timeout_of(&t.page, &o)?, &click_opts(&o, 2, false)?)
+                .map_err(Into::into)
+        });
+        m.add_method("hover", |_, t, o: Option<Table>| {
+            t.page
+                .click(&t.sel, timeout_of(&t.page, &o)?, &click_opts(&o, 1, true)?)
+                .map_err(Into::into)
+        });
+        m.add_method("fill", |_, t, (text, o): (String, Option<Table>)| {
+            t.page
+                .fill(&t.sel, &text, timeout_of(&t.page, &o)?)
+                .map_err(Into::into)
+        });
+        m.add_method("focus", |_, t, o: Option<Table>| {
+            t.page
+                .focus(&t.sel, timeout_of(&t.page, &o)?)
+                .map_err(Into::into)
+        });
+        m.add_method("press", |_, t, (key, o): (String, Option<Table>)| {
+            t.page.focus(&t.sel, timeout_of(&t.page, &o)?)?;
+            t.page.press_key(&key).map_err(Into::into)
+        });
+        m.add_method("inner_text", |lua, t, o: Option<Table>| {
+            do_read(lua, &t.page, &t.sel, INNER_TEXT, &[], &o)
+        });
+        m.add_method("text_content", |lua, t, o: Option<Table>| {
+            do_read(lua, &t.page, &t.sel, TEXT_CONTENT, &[], &o)
+        });
+        m.add_method("inner_html", |lua, t, o: Option<Table>| {
+            do_read(lua, &t.page, &t.sel, INNER_HTML, &[], &o)
+        });
+        m.add_method("input_value", |lua, t, o: Option<Table>| {
+            do_read(lua, &t.page, &t.sel, INPUT_VALUE, &[], &o)
+        });
+        m.add_method(
+            "get_attribute",
+            |lua, t, (n, o): (String, Option<Table>)| {
+                do_read(lua, &t.page, &t.sel, GET_ATTR, &[json!(n)], &o)
+            },
+        );
+        m.add_method("count", |_, t, ()| t.page.count(&t.sel).map_err(Into::into));
+        m.add_method("is_visible", |_, t, ()| {
+            t.page.is_visible(&t.sel).map_err(Into::into)
+        });
+        m.add_method("wait_for", |_, t, o: Option<Table>| {
+            let state = opt_str(&o, "state")?.unwrap_or_else(|| "visible".into());
+            t.page
+                .wait_for(&t.sel, &state, timeout_of(&t.page, &o)?)
+                .map_err(Into::into)
+        });
+    }
+}
+
+// ---- Page -----------------------------------------------------------------
+
+struct PageUd(Rc<Page>);
+
+impl PageUd {
+    fn loc(&self, sel: String) -> Locator {
+        Locator {
+            page: self.0.clone(),
+            sel,
+        }
+    }
+}
+
+impl UserData for PageUd {
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        // `goto` is a reserved word in Lua 5.2+, so `go` is the primary name;
+        // `page["goto"](page, url)` also works (and plain `page:goto` on 5.1/LuaJIT).
+        for name in ["go", "goto"] {
+            m.add_method(name, |_, t, (url, o): (String, Option<Table>)| {
+                let wait = opt_str(&o, "wait_until")?.unwrap_or_else(|| "load".into());
+                t.0.goto(&url, &wait, timeout_of(&t.0, &o)?)
+                    .map_err(Into::into)
+            });
+        }
+        m.add_method("url", |lua, t, ()| {
+            to_lua(lua, &t.0.evaluate("location.href")?)
+        });
+        m.add_method("title", |lua, t, ()| {
+            to_lua(lua, &t.0.evaluate("document.title")?)
+        });
+        m.add_method("content", |lua, t, ()| {
+            to_lua(lua, &t.0.evaluate("document.documentElement.outerHTML")?)
+        });
+        // page:evaluate("1 + 1") -> 2. Expression or async function body result; JSON in, JSON out.
+        m.add_method("evaluate", |lua, t, js: String| {
+            to_lua(lua, &t.0.evaluate(&js)?)
+        });
+        m.add_method("set_default_timeout", |_, t, v: f64| {
+            t.0.set_default_timeout(ms(v));
+            Ok(())
+        });
+        m.add_method("screenshot", |lua, t, o: Option<Table>| {
+            let path = opt_str(&o, "path")?;
+            let format = opt_str(&o, "format")?
+                .or_else(|| {
+                    path.as_deref()
+                        .filter(|p| p.ends_with(".jpg") || p.ends_with(".jpeg"))
+                        .map(|_| "jpeg".into())
+                })
+                .unwrap_or_else(|| "png".into());
+            let quality = opt_f64(&o, "quality")?.map(|q| q as i64);
+            let full = opt_bool(&o, "full_page")?.unwrap_or(false);
+            let bytes =
+                t.0.screenshot(&format, quality, full, timeout_of(&t.0, &o)?)?;
+            match path {
+                Some(p) => {
+                    std::fs::write(&p, &bytes)
+                        .map_err(|e| err(format!("cannot write {p}: {e}")))?;
+                    Ok(Value::Nil)
+                }
+                None => Ok(Value::String(lua.create_string(&bytes)?)),
+            }
+        });
+        m.add_method("close", |_, t, ()| t.0.close().map_err(Into::into));
+
+        m.add_method("locator", |_, t, sel: String| Ok(t.loc(sel)));
+        m.add_method("get_by_text", |_, t, (s, o): (String, Option<Table>)| {
+            Ok(t.loc(by_text(&s, &o)?))
+        });
+        m.add_method("get_by_label", |_, t, (s, o): (String, Option<Table>)| {
+            Ok(t.loc(by_label(&s, &o)?))
+        });
+        m.add_method("get_by_role", |_, t, (s, o): (String, Option<Table>)| {
+            Ok(t.loc(by_role(&s, &o)?))
+        });
+        m.add_method(
+            "get_by_placeholder",
+            |_, t, (s, o): (String, Option<Table>)| Ok(t.loc(by_placeholder(&s, &o)?)),
+        );
+        m.add_method(
+            "get_by_test_id",
+            |_, t, s: String| Ok(t.loc(by_test_id(&s))),
+        );
+
+        // Shortcuts, as in Playwright: page:click(sel) == page:locator(sel):click().
+        m.add_method("click", |_, t, (sel, o): (String, Option<Table>)| {
+            t.0.click(&sel, timeout_of(&t.0, &o)?, &click_opts(&o, 1, false)?)
+                .map_err(Into::into)
+        });
+        m.add_method(
+            "fill",
+            |_, t, (sel, text, o): (String, String, Option<Table>)| {
+                t.0.fill(&sel, &text, timeout_of(&t.0, &o)?)
+                    .map_err(Into::into)
+            },
+        );
+        m.add_method(
+            "wait_for_selector",
+            |_, t, (sel, o): (String, Option<Table>)| {
+                let state = opt_str(&o, "state")?.unwrap_or_else(|| "visible".into());
+                t.0.wait_for(&sel, &state, timeout_of(&t.0, &o)?)?;
+                Ok(t.loc(sel))
+            },
+        );
+        // Press a key on whatever has focus.
+        m.add_method("press", |_, t, key: String| {
+            t.0.press_key(&key).map_err(Into::into)
+        });
+    }
+}
+
+// ---- Browser ---------------------------------------------------------------
+
+struct BrowserUd(browser::Shared);
+
+impl UserData for BrowserUd {
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_method("new_page", |_, t, ()| Ok(PageUd(browser::new_page(&t.0)?)));
+        m.add_method("pages", |lua, t, ()| {
+            let out = lua.create_table()?;
+            for p in browser::pages(&t.0)? {
+                out.push(PageUd(p))?;
+            }
+            Ok(out)
+        });
+        // The first open tab, or a new one if there is none.
+        m.add_method("page", |_, t, ()| {
+            let mut pages = browser::pages(&t.0)?;
+            Ok(PageUd(if pages.is_empty() {
+                browser::new_page(&t.0)?
+            } else {
+                pages.remove(0)
+            }))
+        });
+        m.add_method("version", |_, t, ()| {
+            t.0.borrow_mut().version().map_err(mlua::Error::from)
+        });
+        // Launched browsers are shut down; attached browsers are just disconnected.
+        m.add_method("close", |_, t, ()| {
+            t.0.borrow_mut().close();
+            Ok(())
+        });
+    }
+}
+
+// ---- module ------------------------------------------------------------------
+
+#[mlua::lua_module]
+fn rpa(lua: &Lua) -> Result<Table> {
+    let m = lua.create_table()?;
+    m.set("_VERSION", env!("CARGO_PKG_VERSION"))?;
+
+    // rpa.connect("http://127.0.0.1:9222") | "127.0.0.1:9222" | 9222 | "ws://..."
+    m.set(
+        "connect",
+        lua.create_function(|_, endpoint: Value| {
+            let e = match endpoint {
+                Value::String(s) => s.to_string_lossy().to_string(),
+                Value::Integer(i) => i.to_string(),
+                Value::Number(n) => (n as i64).to_string(),
+                other => {
+                    return Err(err(format!(
+                        "endpoint must be a string or port, got {}",
+                        other.type_name()
+                    )))
+                }
+            };
+            Ok(BrowserUd(browser::Browser::attach(&e)?))
+        })?,
+    )?;
+
+    // rpa.launch{ executable=, headless=true, no_sandbox=false, user_data_dir=, args={}, timeout=30000 }
+    m.set(
+        "launch",
+        lua.create_function(|_, o: Option<Table>| {
+            let args = match &o {
+                Some(t) => t.get::<Option<Vec<String>>>("args")?.unwrap_or_default(),
+                None => Vec::new(),
+            };
+            let env_no_sandbox =
+                std::env::var("RPA_NO_SANDBOX").is_ok_and(|v| !v.is_empty() && v != "0");
+            let opts = chrome::LaunchOptions {
+                executable: opt_str(&o, "executable")?.map(PathBuf::from),
+                headless: opt_bool(&o, "headless")?.unwrap_or(true),
+                no_sandbox: opt_bool(&o, "no_sandbox")?.unwrap_or(env_no_sandbox),
+                user_data_dir: opt_str(&o, "user_data_dir")?.map(PathBuf::from),
+                args,
+                timeout: ms(opt_f64(&o, "timeout")?.unwrap_or(30_000.0)),
+            };
+            Ok(BrowserUd(browser::Browser::launch(&opts)?))
+        })?,
+    )?;
+
+    // rpa.find_chrome() -> path | nil
+    m.set(
+        "find_chrome",
+        lua.create_function(
+            |_, ()| Ok(chrome::find_executable().map(|p| p.display().to_string())),
+        )?,
+    )?;
+    Ok(m)
+}
