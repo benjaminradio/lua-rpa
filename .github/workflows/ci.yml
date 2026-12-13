@@ -37,6 +37,7 @@ jobs:
       - name: Test (launch Chrome)
         run: |
           ${{ matrix.pkg }} tests/test.lua "./target/release/lib?.so"
+          ${{ matrix.pkg }} tests/errors.lua "./target/release/lib?.so"
           ${{ matrix.pkg }} tests/cdp.lua "./target/release/lib?.so"
           ${{ matrix.pkg }} tests/roles.lua "./target/release/lib?.so"
           ${{ matrix.pkg }} tests/frames.lua "./target/release/lib?.so"
@@ -64,10 +65,19 @@ jobs:
       - run: cargo clippy --release -- -D warnings
 
   windows-check:
-    name: Build (Windows, Lua 5.4)
+    name: Build and error test (Windows, Lua 5.4)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release
+      # Lua errors are longjmps on Windows; this proves they reach pcall instead of aborting.
+      - uses: leafo/gh-actions-lua@v10
+        with:
+          luaVersion: "5.4"
+      - name: Lua error propagation
+        shell: bash
+        run: |
+          cp target/release/rpa.dll ./rpa.dll
+          lua tests/errors.lua "./?.dll"

@@ -30,4 +30,6 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
+# Do NOT set panic = "abort". Lua raises errors with longjmp; on Windows (x64, Lua built as C)
+# that is an SEH unwind through this module's frames, and with panic=abort Rust turns it into
+# "panic in a function that cannot unwind" and kills the process on every raised Lua error.
