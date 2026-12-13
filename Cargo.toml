@@ -1,0 +1,33 @@
+[package]
+name = "lua-rpa"
+version = "0.1.0"
+edition = "2021"
+description = "Web automation (CDP) for Lua: part of the lua-rpa toolkit"
+license = "MIT"
+repository = "https://github.com/benjaminradio/lua-rpa"
+
+[lib]
+name = "rpa"
+crate-type = ["cdylib"]
+
+[features]
+# Select the Lua ABI to target. Exactly one must be enabled.
+default = ["lua54"]
+lua51 = ["mlua/lua51"]
+lua52 = ["mlua/lua52"]
+lua53 = ["mlua/lua53"]
+lua54 = ["mlua/lua54"]
+lua55 = ["mlua/lua55"]
+
+[dependencies]
+mlua = { version = "0.12.2", features = ["module", "serialize"] }
+serde_json = "1"
+base64 = "0.22"
+tungstenite = "0.28"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

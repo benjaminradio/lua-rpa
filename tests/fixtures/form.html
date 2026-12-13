@@ -1,0 +1,60 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Rpa fixture</title>
+<style>
+  body { font: 16px sans-serif; margin: 20px; }
+  #moving { position: absolute; top: 330px; left: 0; transition: left 0.6s linear; }
+  #moving.go { left: 300px; }
+  #overlay { position: absolute; top: 0; left: 0; width: 100%; height: 700px; background: rgba(0,0,0,.2); z-index: 10; }
+  #spacer { height: 1200px; }
+</style>
+</head>
+<body>
+<h1>Rpa fixture</h1>
+
+<p>Count: <span id="count">0</span> <button id="inc" onclick="count.textContent = +count.textContent + 1">Increment</button></p>
+
+<p><label for="name">Name</label> <input id="name" placeholder="Your name"></p>
+<p><input id="pw" type="password" aria-label="Password"></p>
+
+<ul id="list"><li>one</li><li>two</li><li>three</li></ul>
+
+<p><button id="covered" onclick="out.textContent = 'covered clicked'">Covered</button></p>
+<div id="overlay"></div>
+
+<p><button id="late-enable" disabled onclick="out.textContent = 'enabled clicked'">Enable me</button></p>
+<p><button id="alerter" onclick="alert('hi'); out.textContent = 'after alert'">Alert</button></p>
+<p><a id="next" href="page2.html">Next page</a></p>
+<div id="hidden" style="display:none">secret</div>
+
+<button id="moving" onclick="out.textContent = 'moving clicked'">Moving</button>
+
+<div id="host"></div>
+<p id="out">idle</p>
+<div id="spacer"></div>
+<button id="far" onclick="out.textContent = 'far clicked'">Far below</button>
+
+<script>
+  const out = document.getElementById('out');
+  const count = document.getElementById('count');
+  // Remove the overlay after 500ms, enable the button after 400ms.
+  setTimeout(() => document.getElementById('overlay').remove(), 500);
+  setTimeout(() => document.getElementById('late-enable').disabled = false, 400);
+  // Add a button late.
+  setTimeout(() => {
+    const b = document.createElement('button');
+    b.id = 'late'; b.textContent = 'Late button';
+    b.onclick = () => out.textContent = 'late clicked';
+    document.body.appendChild(b);
+  }, 400);
+  // Start the animation a moment after load.
+  setTimeout(() => document.getElementById('moving').classList.add('go'), 100);
+  // Shadow DOM.
+  const root = document.getElementById('host').attachShadow({ mode: 'open' });
+  root.innerHTML = '<button id="shadow-btn">Shadow button</button>';
+  root.firstChild.onclick = () => out.textContent = 'shadow clicked';
+</script>
+</body>
+</html>

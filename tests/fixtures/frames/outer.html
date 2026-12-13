@@ -1,0 +1,11 @@
+<!doctype html><title>outer</title>
+<body style="margin:0">
+<a href="#e" id="mail">Email</a> <button id="top" onclick="document.title='top clicked'">Top</button>
+<div style="height:100px"></div>
+<iframe name="filter" id="f1" style="margin-left:50px;border:0;width:320px;height:160px"></iframe>
+<iframe name="nested" id="f2" style="width:340px;height:260px"></iframe>
+<script>
+  const host = new URLSearchParams(location.search).get('inner') || '';
+  document.getElementById('f1').src = host + 'inner.html';
+  document.getElementById('f2').src = host + 'nest.html';
+</script>
