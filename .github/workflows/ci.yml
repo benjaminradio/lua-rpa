@@ -73,13 +73,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release
       # Lua errors are longjmps on Windows; this proves they reach pcall instead of aborting.
-      # gh-actions-lua compiles Lua with MSVC on Windows, which needs `cl` on PATH.
+      # The module imports its Lua API from lua54.dll by name (like LuaBinaries' lua54.exe),
+      # so build Lua 5.4 as lua54.dll + a lua.exe linked against it. Needs `cl` on PATH.
       - uses: ilammy/msvc-dev-cmd@v1
-      - uses: leafo/gh-actions-lua@v10
-        with:
-          luaVersion: "5.4"
+      - name: Build Lua 5.4 (DLL + exe) with MSVC
+        shell: bash
+        run: |
+          # Git Bash rewrites /flags into paths, and its `link` shadows MSVC's: use cl for everything.
+          export MSYS2_ARG_CONV_EXCL='*'
+          mkdir luabuild && cd luabuild
+          curl -fsSL -o lua.tar.gz https://www.lua.org/ftp/lua-5.4.7.tar.gz
+          tar xzf lua.tar.gz
+          cd lua-5.4.7/src
+          libsrc=$(ls *.c | grep -v -x -e lua.c -e luac.c)
+          cl /nologo /MD /O2 /DLUA_BUILD_AS_DLL /LD $libsrc /Fe:lua54.dll
+          cl /nologo /MD /O2 /DLUA_BUILD_AS_DLL lua.c /Fe:lua.exe lua54.lib
+          cd ../../..
+          mkdir luabin
+          cp luabuild/lua-5.4.7/src/lua.exe luabuild/lua-5.4.7/src/lua54.dll luabin/
       - name: Lua error propagation
         shell: bash
         run: |
-          cp target/release/rpa.dll ./rpa.dll
-          lua tests/errors.lua "./?.dll"
+          cp target/release/rpa.dll luabin/rpa.dll
+          cd luabin
+          ./lua.exe ../tests/errors.lua "./?.dll"
