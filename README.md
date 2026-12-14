@@ -112,6 +112,10 @@ page:frame_locator("iframe#outer"):frame_locator("iframe#inner"):locator("#ok"):
 page:locator("#panel"):frame_locator("iframe"):first():get_by_label("City"):fill("Oslo")
 ```
 
+A click inside an iframe is only reported as done once the frame actually received the mouse
+event; if something in the parent page covers the iframe, it waits (and times out with
+"pointer events did not reach the element's frame") instead of clicking the cover.
+
 A frame locator is strict like a Playwright one: if its selector matches several iframes,
 actions fail until you narrow it with `:first()`, `:last()` or `:nth(i)`. The selector
 string form `iframe >> internal:control=enter-frame >> <selector>` works anywhere a selector does.

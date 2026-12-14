@@ -1150,6 +1150,18 @@ impl Page {
     pub fn click(&self, selector: &str, timeout: Duration, o: &ClickOpts) -> Result<()> {
         let what = if o.hover_only { "hovering" } else { "clicking" };
         self.with_element(selector, timeout, what, &["visible", "enabled", "stable"], |h, left| {
+            // Inside an iframe the browser routes the mouse event to the frame from the
+            // outside, which can lag right after the frame appeared: let it paint first.
+            let in_frame = h.frame != self.main_frame;
+            if in_frame {
+                let _ = self.call_on(
+                    h,
+                    "async function() { await Promise.race([new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))), new Promise(r => setTimeout(r, 500))]); }",
+                    &[],
+                    true,
+                    left,
+                );
+            }
             // Stale/invalid-layout errors here are Protocol errors => retried.
             self.call_s(&h.session, "DOM.scrollIntoViewIfNeeded", json!({ "objectId": h.obj }), left)?;
             let Some(((x, y), (lx, ly))) = self.clickable_point(h)? else {
@@ -1162,8 +1174,19 @@ impl Page {
             // the mouse is dispatched on the page in main-viewport pixels (x, y).
             let setup = self.call_on(
                 h,
-                "function(x, y) { const i = globalThis.__rpa; const r = i.setupHitTargetInterceptor(this, 'mouse', { x, y }, false); if (typeof r === 'string') return r; globalThis.__rpa_hit = r; return 'ok'; }",
-                &[json!(lx), json!(ly)],
+                "function(x, y, ev) { const i = globalThis.__rpa; const r = i.setupHitTargetInterceptor(this, 'mouse', { x, y }, false); if (typeof r === 'string') return r; globalThis.__rpa_hit = r; globalThis.__rpa_seen = 0; globalThis.__rpa_seen_ev = ev; if (ev) { globalThis.__rpa_seen_fn = () => { globalThis.__rpa_seen++; }; window.addEventListener(ev, globalThis.__rpa_seen_fn, true); } return 'ok'; }",
+                &[
+                    json!(lx),
+                    json!(ly),
+                    // In an iframe, watch for the event actually arriving (see below).
+                    json!(if !in_frame {
+                        ""
+                    } else if o.hover_only {
+                        "mousemove"
+                    } else {
+                        "mousedown"
+                    }),
+                ],
                 false,
                 left,
             )?;
@@ -1191,14 +1214,46 @@ impl Page {
                 }
                 Ok(())
             })();
+            // Did the frame receive the mouse event? The in-frame hit-target check cannot see
+            // what covers the frame from outside (e.g. an overlay in the parent page), and
+            // the browser may route early events elsewhere. Not seen => retry the click.
+            let mut seen = true;
+            if in_frame && sent.is_ok() {
+                let patience = Instant::now() + Duration::from_millis(500);
+                loop {
+                    let n = self.call_on(
+                        h,
+                        "function() { return globalThis.__rpa_seen || 0; }",
+                        &[],
+                        false,
+                        left,
+                    );
+                    match n {
+                        Ok(v) if v.as_i64().unwrap_or(0) == 0 => {
+                            if Instant::now() >= patience {
+                                seen = false;
+                                break;
+                            }
+                            self.pump(Duration::from_millis(20))?;
+                        }
+                        // Seen, or the call failed because the click navigated away.
+                        _ => break,
+                    }
+                }
+            }
             let stop = self.call_on(
                 h,
-                "function() { const h = globalThis.__rpa_hit; globalThis.__rpa_hit = undefined; return h ? h.stop() : 'done'; }",
+                "function() { const ev = globalThis.__rpa_seen_ev; if (ev && globalThis.__rpa_seen_fn) window.removeEventListener(ev, globalThis.__rpa_seen_fn, true); const h = globalThis.__rpa_hit; globalThis.__rpa_hit = undefined; return h ? h.stop() : 'done'; }",
                 &[],
                 false,
                 left,
             );
             sent?;
+            if !seen {
+                return Ok(Step::Retry(
+                    "pointer events did not reach the element's frame (something may cover the iframe)".into(),
+                ));
+            }
             match stop {
                 Ok(Value::Object(o)) => Ok(Step::Retry(format!(
                     "{} intercepted pointer events",

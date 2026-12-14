@@ -34,6 +34,13 @@ jobs:
         run: google-chrome --version
       - name: Build
         run: cargo build --release --no-default-features --features ${{ matrix.feature }}
+      - name: Upload module (Linux, Lua ${{ matrix.lua }})
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rpa-lua${{ matrix.lua }}-linux-x64
+          path: target/release/librpa.so
+          if-no-files-found: warn
       - name: Test (launch Chrome)
         run: |
           ${{ matrix.pkg }} tests/test.lua "./target/release/lib?.so"
@@ -72,6 +79,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release
+      # Download this from the run's "Artifacts" section to try the module on Windows.
+      # (Needs lua54.dll beside lua.exe: LuaBinaries' lua54.exe has it. Other Lua versions and
+      # 32-bit builds: run the "Release" workflow manually and download its artifacts.)
+      - name: Upload module (Windows, Lua 5.4, x64)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rpa-lua5.4-windows-x64
+          path: target/release/rpa.dll
+          if-no-files-found: warn
       # Lua errors are longjmps on Windows; this proves they reach pcall instead of aborting.
       # The module imports its Lua API from lua54.dll by name (like LuaBinaries' lua54.exe),
       # so build Lua 5.4 as lua54.dll + a lua.exe linked against it. Needs `cl` on PATH.
