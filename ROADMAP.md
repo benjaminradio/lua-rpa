@@ -2,10 +2,11 @@
 
 ## What is verified
 
-Tested in CI-style runs on **Linux x64, Chrome 158, Lua 5.4** (launch mode). 200 assertions:
+Tested in CI-style runs on **Linux x64, Chrome 158, Lua 5.4** (launch mode). 254 assertions:
 
 | Suite | Covers |
 |---|---|
+| `tests/errors.lua` (54) | Lua errors propagate to `pcall` (no browser needed; Windows regression, see below) |
 | `tests/test.lua` (44) | Playwright-style actions, auto-wait, locators, dialogs, shadow DOM, tabs |
 | `tests/cdp.lua` (39) | raw `call`/`wait_event`, spyweb helpers, cookies, contexts |
 | `tests/roles.lua` (18) | `get_by_role` options, `role=` selectors |
@@ -18,6 +19,8 @@ Tested in CI-style runs on **Linux x64, Chrome 158, Lua 5.4** (launch mode). 200
 
 * **Real sites.** Everything above runs against local fixtures. Live apps bring heavy
   JavaScript, anti-automation, cookies/SSO, slow networks.
+* **Windows.** A first Windows run hit an abort on every raised Lua error (fixed by removing
+  `panic = "abort"`; the fix is not yet confirmed on Windows, and CI now runs `tests/errors.lua` there).
 * **Windows and macOS.** Chrome discovery, process shutdown and temp-dir cleanup are written
   for them but have not been run. The release workflow (Windows x64/x86, Lua 5.1-5.5) has
   not been run either; CI covers only Linux with Lua 5.3/5.4.

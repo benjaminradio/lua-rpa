@@ -57,6 +57,24 @@ local function suite(label, browser, outer_url)
   filter:get_by_role("button", { name = "Far away" }):click()
   eq(filter:locator("#out"):inner_text(), "far clicked", label .. ": scrolled into view inside frame")
 
+  -- something in the PARENT page covers the iframe: the click must not "succeed" silently.
+  -- It waits for the overlay to go away (then clicks), instead of reporting a click that never arrived.
+  page:evaluate([[(() => { const o = document.createElement('div'); o.id = 'cover';
+    o.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.01)';
+    document.body.append(o); setTimeout(() => o.remove(), 900); })()]])
+  filter:locator("#city"):fill("Rome")
+  local t_cover = rpa.now()
+  filter:get_by_role("button", { name = "Clear" }):click()
+  eq(rpa.now() - t_cover > 600, true, label .. ": waited for the covering overlay to go away")
+  eq(filter:locator("#out"):inner_text(), "cleared", label .. ": click landed once the overlay was gone")
+  eq(filter:locator("#city"):input_value(), "", label .. ": and its handler ran")
+  fails(function()
+    page:evaluate([[(() => { const o = document.createElement('div'); o.id = 'cover2';
+      o.style.cssText = 'position:fixed;inset:0;z-index:9999'; document.body.append(o); })()]])
+    filter:get_by_role("button", { name = "Clear" }):click{ timeout = 1200 }
+  end, "pointer events did not reach", label .. ": a permanent overlay is reported, not ignored")
+  page:evaluate("document.getElementById('cover2').remove()")
+
   -- the main page is unaffected, even after acting in the frame
   page:get_by_role("button", { name = "Top" }):click()
   eq(page:title(), "top clicked", label .. ": main-frame click after frame actions")
