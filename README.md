@@ -120,6 +120,35 @@ A frame locator is strict like a Playwright one: if its selector matches several
 actions fail until you narrow it with `:first()`, `:last()` or `:nth(i)`. The selector
 string form `iframe >> internal:control=enter-frame >> <selector>` works anywhere a selector does.
 
+## Clearing fields
+
+```lua
+page:locator("#name"):clear()          -- same as fill("")
+page:clear("#name")                    -- selector shortcut
+page:locator("#name"):clear():fill("Ada") -- clear, then fill; fill replaces the whole value anyway
+```
+
+`clear` waits for the field to be visible, enabled and editable like `fill`, and fires `input`/`change`.
+`fill` itself selects and replaces the existing content, so `clear` is mainly for the field you want empty.
+
+## Waiting for a person
+
+`io.input()` only *returns* the current input file; it never reads. Use `io.read()` or:
+
+```lua
+rpa.pause("Log in in the browser window, then press Enter... ")
+```
+
+`rpa.pause` prints the prompt, discards anything typed or buffered earlier (so a stale Enter cannot skip it),
+and blocks until a new line arrives. If stdin is closed or not interactive it raises an error instead of
+silently continuing. Returns the line typed.
+
+## Lua version mismatch
+
+The module is built per Lua version. Loading a build into a different Lua (for example the Lua 5.4 build in
+Lua 5.5) used to crash with no message because the C ABIs differ; it now raises a normal, catchable error
+saying which version the build is for. Use the `rpa-lua5.X-*` asset that matches your interpreter.
+
 ## Select options
 
 ```lua
@@ -218,6 +247,9 @@ RPA_NO_SANDBOX=1 lua5.4 tests/frames.lua "./target/release/lib?.so"  # iframes (
 RPA_NO_SANDBOX=1 lua5.4 tests/downloads.lua "./target/release/lib?.so" # downloads (needs python3 + curl)
 RPA_NO_SANDBOX=1 lua5.4 tests/popups.lua "./target/release/lib?.so"    # popups + load state (needs python3 + curl)
 RPA_NO_SANDBOX=1 lua5.4 tests/select.lua "./target/release/lib?.so"    # select_option
+RPA_NO_SANDBOX=1 lua5.4 tests/fill.lua "./target/release/lib?.so"      # clear/fill
+RPA_NO_SANDBOX=1 lua5.4 tests/pause.lua "./target/release/lib?.so"     # rpa.pause (Unix)
+python3 tests/pause_tty.py lua5.4 "./target/release/lib?.so"            # rpa.pause on a pty
 ```
 
 Release binaries are built per Lua version for Linux x64 and Windows x64/x86 by

@@ -82,7 +82,7 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y lua${{ matrix.lua }}
           google-chrome --version
-          for t in errors test cdp roles frames downloads popups select; do
+          for t in errors test cdp roles frames downloads popups select fill pause; do
             RPA_NO_SANDBOX=1 lua${{ matrix.lua }} tests/$t.lua \
               "target/${{ matrix.triple }}/release/lib?.so"
           done

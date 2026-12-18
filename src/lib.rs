@@ -5,7 +5,9 @@ mod browser;
 mod cdp;
 mod chrome;
 mod error;
+mod hostcheck;
 mod page;
+mod pause;
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -293,6 +295,12 @@ impl UserData for Locator {
         m.add_method("focus", |_, t, o: Option<Table>| {
             t.page
                 .focus(&t.sel, timeout_of(&t.page, &o)?)
+                .map_err(Into::into)
+        });
+        // Empties an input, textarea or contenteditable (Playwright's locator.clear()).
+        m.add_method("clear", |_, t, o: Option<Table>| {
+            t.page
+                .fill(&t.sel, "", timeout_of(&t.page, &o)?)
                 .map_err(Into::into)
         });
         // locator:select_option("Label or value")
@@ -819,6 +827,10 @@ impl UserData for PageUd {
                     .map_err(Into::into)
             },
         );
+        m.add_method("clear", |_, t, (sel, o): (String, Option<Table>)| {
+            t.0.fill(&sel, "", timeout_of(&t.0, &o)?)
+                .map_err(Into::into)
+        });
         m.add_method(
             "select_option",
             |_, t, (sel, spec, o): (String, Value, Option<Table>)| {
@@ -929,7 +941,20 @@ impl UserData for BrowserUd {
 
 // ---- module ------------------------------------------------------------------
 
-#[mlua::lua_module]
+/// Exported entry point for `require "rpa"`: verify the interpreter first, then run mlua's
+/// generated `luaopen_rpa_impl`. (See `hostcheck.rs` for why.)
+///
+/// # Safety
+/// Called by Lua with a valid state.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn luaopen_rpa(state: *mut mlua::lua_State) -> std::os::raw::c_int {
+    if let Some(msg) = hostcheck::mismatch(state) {
+        return hostcheck::raise(state, &msg);
+    }
+    luaopen_rpa_impl(state)
+}
+
+#[mlua::lua_module(name = "rpa_impl")]
 fn rpa(lua: &Lua) -> Result<Table> {
     let m = lua.create_table()?;
     m.set("_VERSION", env!("CARGO_PKG_VERSION"))?;
@@ -942,6 +967,19 @@ fn rpa(lua: &Lua) -> Result<Table> {
         lua.create_function(|_, v: f64| {
             std::thread::sleep(ms(v));
             Ok(())
+        })?,
+    )?;
+
+    // rpa.pause([message]) -> the line typed. Blocks until the person presses Enter, e.g. to
+    // finish a login by hand in the visible browser and then resume the automation.
+    m.set(
+        "pause",
+        lua.create_function(|_, msg: Option<String>| {
+            pause::wait_for_enter(
+                msg.as_deref()
+                    .unwrap_or("Press Enter to continue the automation... "),
+            )
+            .map_err(err)
         })?,
     )?;
 
