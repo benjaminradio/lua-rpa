@@ -51,6 +51,9 @@ jobs:
           ${{ matrix.pkg }} tests/downloads.lua "./target/release/lib?.so"
           ${{ matrix.pkg }} tests/popups.lua "./target/release/lib?.so"
           ${{ matrix.pkg }} tests/select.lua "./target/release/lib?.so"
+          ${{ matrix.pkg }} tests/fill.lua "./target/release/lib?.so"
+          ${{ matrix.pkg }} tests/pause.lua "./target/release/lib?.so"
+          python3 tests/pause_tty.py ${{ matrix.pkg }} "./target/release/lib?.so"
       - name: Test (attach to a running Chrome)
         run: |
           google-chrome --headless=new --no-sandbox --remote-debugging-port=9222 \
@@ -59,6 +62,41 @@ jobs:
           export RPA_ENDPOINT=http://127.0.0.1:9222
           ${{ matrix.pkg }} tests/test.lua "./target/release/lib?.so"
           ${{ matrix.pkg }} tests/cdp.lua "./target/release/lib?.so"
+
+  lua55:
+    name: Test (Lua 5.5 from source) and version-mismatch check
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: lua55
+      - name: Build Lua 5.5
+        run: |
+          curl -fsSL https://www.lua.org/ftp/lua-5.5.0.tar.gz | tar xz
+          make -C lua-5.5.0 posix MYCFLAGS="-DLUA_USE_DLOPEN" MYLIBS="-ldl" MYLDFLAGS="-Wl,-E"
+          echo "LUA55=$PWD/lua-5.5.0/src/lua" >> "$GITHUB_ENV"
+      - name: Build (Lua 5.5)
+        run: cargo build --release --no-default-features --features lua55
+      - name: Upload module (Linux, Lua 5.5)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rpa-lua5.5-linux-x64
+          path: target/release/librpa.so
+          if-no-files-found: warn
+      - name: Test
+        run: |
+          for t in errors test cdp roles frames downloads popups select fill pause; do
+            echo "== $t"; "$LUA55" tests/$t.lua "./target/release/lib?.so"
+          done
+      - name: A Lua 5.4 build loaded into Lua 5.5 is a clean error, not a crash
+        run: |
+          cargo build --release --no-default-features --features lua54 --target-dir target54
+          out=$("$LUA55" -e 'package.cpath="./target54/release/lib?.so;"..package.cpath; local ok,e=pcall(require,"rpa"); print(ok, e)')
+          echo "$out"
+          echo "$out" | grep -q "false" && echo "$out" | grep -q "built for Lua 5.4 but is running inside Lua 5.5"
 
   clippy:
     runs-on: ubuntu-22.04

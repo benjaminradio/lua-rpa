@@ -10,9 +10,11 @@ Tested in CI-style runs on **Linux x64, Chrome 158, Lua 5.4** (launch mode). 254
 | `tests/test.lua` (44) | Playwright-style actions, auto-wait, locators, dialogs, shadow DOM, tabs |
 | `tests/cdp.lua` (39) | raw `call`/`wait_event`, spyweb helpers, cookies, contexts |
 | `tests/roles.lua` (18) | `get_by_role` options, `role=` selectors |
-| `tests/frames.lua` (41) | iframes: same-process and cross-site (OOPIF), nested, navigating, late |
+| `tests/frames.lua` (49) | iframes: same-process and cross-site (OOPIF), nested, navigating, late |
 | `tests/downloads.lua` (19) | `expect_download`, `save_as`, slow/iframe/navigation/blob downloads |
 | `tests/select.lua` (24) | `select_option`: label/value/index/string, multi, clear, late options, disabled, iframe |
+| `tests/fill.lua` (14) | `clear`, `fill` replacing content, events |
+| `tests/pause.lua` (5), `tests/pause_tty.py` | `rpa.pause` blocking, stale input ignored, closed-stdin error (Unix) |
 | `tests/popups.lua` (15) | `expect_popup` (window.open, `_blank`, noopener, waiter form), `wait_for_load_state`, downloads in a popup |
 
 ## Not verified yet (please watch for these in live use)
