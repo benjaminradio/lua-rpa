@@ -6,6 +6,7 @@ mod cdp;
 mod chrome;
 mod error;
 mod hostcheck;
+mod interrupt;
 mod page;
 mod pause;
 
@@ -956,6 +957,7 @@ pub unsafe extern "C-unwind" fn luaopen_rpa(state: *mut mlua::lua_State) -> std:
 
 #[mlua::lua_module(name = "rpa_impl")]
 fn rpa(lua: &Lua) -> Result<Table> {
+    interrupt::install();
     let m = lua.create_table()?;
     m.set("_VERSION", env!("CARGO_PKG_VERSION"))?;
 
@@ -964,10 +966,7 @@ fn rpa(lua: &Lua) -> Result<Table> {
     // rpa.sleep(ms): plain sleep. Prefer page:sleep / browser:sleep while a page is live.
     m.set(
         "sleep",
-        lua.create_function(|_, v: f64| {
-            std::thread::sleep(ms(v));
-            Ok(())
-        })?,
+        lua.create_function(|_, v: f64| interrupt::sleep(ms(v)).map_err(err))?,
     )?;
 
     // rpa.pause([message]) -> the line typed. Blocks until the person presses Enter, e.g. to

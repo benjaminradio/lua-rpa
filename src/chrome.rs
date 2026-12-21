@@ -233,6 +233,12 @@ pub fn launch(o: &LaunchOptions) -> Result<Launched> {
             cleanup(&temp_dir);
             return Err(Error::timeout("timed out waiting for Chrome to start"));
         }
+        if let Err(e) = crate::interrupt::check() {
+            let _ = child.kill();
+            let _ = child.wait();
+            cleanup(&temp_dir);
+            return Err(e);
+        }
         std::thread::sleep(Duration::from_millis(25));
     }
 }

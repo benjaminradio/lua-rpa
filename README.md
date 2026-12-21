@@ -143,6 +143,17 @@ rpa.pause("Log in in the browser window, then press Enter... ")
 and blocks until a new line arrives. If stdin is closed or not interactive it raises an error instead of
 silently continuing. Returns the line typed.
 
+## Ctrl+C
+
+Every rpa call blocks until it is done (there are no background threads), so a script runs strictly
+top to bottom. Pressing Ctrl+C stops the automation: any wait (`sleep`, auto-waits, page loads,
+`rpa.pause`) ends within about 100 ms with the error `interrupted (Ctrl+C): the automation was stopped`,
+and a browser that rpa launched is closed. The interruption is sticky, so every later rpa call fails the
+same way and a `pcall` around the automation cannot carry on. A second Ctrl+C ends the process at once.
+
+If you start the automation from another script (`os.execute("lua automation.lua")`), Ctrl+C reaches
+both Lua processes. Check `os.execute`'s results (`ok, how, code`) before continuing in the outer script.
+
 ## Lua version mismatch
 
 The module is built per Lua version. Loading a build into a different Lua (for example the Lua 5.4 build in
@@ -249,6 +260,7 @@ RPA_NO_SANDBOX=1 lua5.4 tests/popups.lua "./target/release/lib?.so"    # popups 
 RPA_NO_SANDBOX=1 lua5.4 tests/select.lua "./target/release/lib?.so"    # select_option
 RPA_NO_SANDBOX=1 lua5.4 tests/fill.lua "./target/release/lib?.so"      # clear/fill
 RPA_NO_SANDBOX=1 lua5.4 tests/pause.lua "./target/release/lib?.so"     # rpa.pause (Unix)
+python3 tests/interrupt.py lua5.4 "./target/release/lib?.so"            # Ctrl+C (Unix)
 python3 tests/pause_tty.py lua5.4 "./target/release/lib?.so"            # rpa.pause on a pty
 ```
 

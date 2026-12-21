@@ -54,6 +54,7 @@ jobs:
           ${{ matrix.pkg }} tests/fill.lua "./target/release/lib?.so"
           ${{ matrix.pkg }} tests/pause.lua "./target/release/lib?.so"
           python3 tests/pause_tty.py ${{ matrix.pkg }} "./target/release/lib?.so"
+          python3 tests/interrupt.py ${{ matrix.pkg }} "./target/release/lib?.so"
       - name: Test (attach to a running Chrome)
         run: |
           google-chrome --headless=new --no-sandbox --remote-debugging-port=9222 \
@@ -91,6 +92,8 @@ jobs:
           for t in errors test cdp roles frames downloads popups select fill pause; do
             echo "== $t"; "$LUA55" tests/$t.lua "./target/release/lib?.so"
           done
+      - name: Ctrl+C
+        run: python3 tests/interrupt.py "$LUA55" "./target/release/lib?.so"
       - name: A Lua 5.4 build loaded into Lua 5.5 is a clean error, not a crash
         run: |
           cargo build --release --no-default-features --features lua54 --target-dir target54

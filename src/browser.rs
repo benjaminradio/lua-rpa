@@ -114,8 +114,8 @@ impl Browser {
         if self.closed {
             return;
         }
-        if self.child.is_some() {
-            // Ask politely, then insist.
+        if self.child.is_some() && !crate::interrupt::is_set() {
+            // Ask politely, then insist (straight to "insist" after Ctrl+C).
             let _ = self
                 .conn
                 .call(None, "Browser.close", json!({}), Duration::from_secs(2));
@@ -123,7 +123,8 @@ impl Browser {
         self.conn.close();
         self.closed = true;
         if let Some(mut c) = self.child.take() {
-            for _ in 0..40 {
+            let tries = if crate::interrupt::is_set() { 0 } else { 40 };
+            for _ in 0..tries {
                 if matches!(c.try_wait(), Ok(Some(_))) {
                     break;
                 }

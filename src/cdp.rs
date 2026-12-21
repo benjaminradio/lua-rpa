@@ -61,6 +61,7 @@ impl Conn {
         if let Some(s) = session {
             msg["sessionId"] = json!(s);
         }
+        crate::interrupt::check()?;
         self.ws.send(Message::text(msg.to_string())).map_err(|e| {
             Error::new(
                 Kind::Closed,
@@ -72,7 +73,11 @@ impl Conn {
 
     /// Read at most one message, waiting up to `wait`. `Ok(None)` = nothing arrived.
     fn read(&mut self, wait: Duration) -> Result<Option<Value>> {
-        let wait = wait.max(Duration::from_millis(1));
+        crate::interrupt::check()?;
+        // Wake regularly so Ctrl+C is noticed even where a blocked read is not interrupted.
+        let wait = wait
+            .max(Duration::from_millis(1))
+            .min(crate::interrupt::SLICE);
         let _ = self.ws.get_ref().set_read_timeout(Some(wait));
         match self.ws.read() {
             Ok(Message::Text(t)) => serde_json::from_str(t.as_str())
@@ -84,6 +89,10 @@ impl Conn {
             )),
             Ok(_) => Ok(None), // ping/pong/binary
             Err(e) if is_timeout(&e) => Ok(None),
+            Err(WsError::Io(io)) if io.kind() == ErrorKind::Interrupted => {
+                crate::interrupt::check()?;
+                Ok(None)
+            }
             Err(WsError::ConnectionClosed | WsError::AlreadyClosed) => Err(Error::new(
                 Kind::Closed,
                 "the browser closed the connection",
